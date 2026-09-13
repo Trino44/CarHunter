@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+
+.venv/
+venv/
+
+facebook_profile/
+auth_state.json
+
+.env
+debug_output.html
+
+.DS_Store
+Thumbs.db

@@ -1,0 +1,7 @@
+to open the listings without scraping new ones run:
+
+
+
+docker compose up -d db
+docker exec -it car_db psql -U postgres -d car_deals -c
+docker compose down

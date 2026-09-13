@@ -1,0 +1,44 @@
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: car_db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: car_deals
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d car_deals"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  scraper:
+    build: .
+    container_name: car_scraper
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: car_deals
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      HEADLESS: "true"
+      BEIRUT_LOCATION_ID: "100246723350243"
+      VEHICLE_CATEGORY_ID: "546583916084032"
+      AUTH_STATE_FILE: "/app/auth_state.json"
+      MIN_PRICE: "1000"
+      MAX_PRICE: "7000"
+      SCROLL_COUNT: "15"
+      SCROLL_DISTANCE: "3500"
+      SCROLL_DELAY: "2.5"
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - .:/app
+
+volumes:
+  pgdata:
