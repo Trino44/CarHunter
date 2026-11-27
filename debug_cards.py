@@ -12,18 +12,12 @@ way you run main.py, as long as AUTH_STATE_FILE is reachable)
 from playwright.sync_api import sync_playwright
 
 from config import (
-    BEIRUT_LOCATION_ID,
-    VEHICLE_CATEGORY_ID,
-    FACEBOOK_BASE_URL,
     AUTH_STATE_FILE,
     HEADLESS,
     SCRAPE_TIMEOUT,
 )
 
-MARKETPLACE_URL = (
-    f"{FACEBOOK_BASE_URL}/marketplace/{BEIRUT_LOCATION_ID}"
-    f"/search?query=Vehicles&category_id={VEHICLE_CATEGORY_ID}&exact=false"
-)
+from scraper import MARKETPLACE_URL
 
 
 def main():
@@ -33,7 +27,7 @@ def main():
             storage_state=AUTH_STATE_FILE,
             viewport={"width": 1440, "height": 900},
             locale="en-US",
-            timezone_id="Asia/Beirut",
+            timezone_id="America/Denver",
         )
         page = context.new_page()
         page.goto(MARKETPLACE_URL, wait_until="domcontentloaded", timeout=SCRAPE_TIMEOUT)
@@ -42,11 +36,28 @@ def main():
         page.wait_for_selector('a[href*="/marketplace/item/"]', timeout=30000)
 
         links = page.locator('a[href*="/marketplace/item/"]')
-        count = min(links.count(), 5)
+        count = min(links.count(), 8)
 
         html_chunks = []
         for i in range(count):
-            outer = links.nth(i).evaluate("el => el.outerHTML")
+            link = links.nth(i)
+
+            try:
+                aria = link.get_attribute("aria-label")
+            except Exception as exc:
+                aria = f"<error: {exc}>"
+
+            try:
+                text = link.inner_text(timeout=5000)
+            except Exception as exc:
+                text = f"<error: {exc}>"
+
+            print("=" * 70)
+            print(f"CARD {i+1}")
+            print("aria-label:", repr(aria))
+            print("inner_text:", repr(text))
+
+            outer = link.evaluate("el => el.outerHTML")
             html_chunks.append(f"<!-- CARD {i+1} -->\n{outer}\n")
 
         with open("debug_output.html", "w", encoding="utf-8") as f:
