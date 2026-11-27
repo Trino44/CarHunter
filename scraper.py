@@ -21,11 +21,6 @@ from config import (
     SCROLL_DELAY,
 )
 
-from database import (
-    create_tables,
-    save_listings,
-)
-
 
 # ============================================================
 # FACEBOOK MARKETPLACE URL - EL PASO, TEXAS
@@ -405,23 +400,6 @@ def try_newest_sort(page):
 
 
 # ============================================================
-# DATABASE
-# ============================================================
-
-def save_scraped_listings(listings):
-    if not listings:
-        print("\nNo listings to save.")
-        return 0
-
-    try:
-        return save_listings(listings)
-
-    except Exception as exc:
-        print("\nDATABASE ERROR:", exc)
-        return 0
-
-
-# ============================================================
 # MAIN SCRAPER
 # ============================================================
 
@@ -452,8 +430,6 @@ def scrape_marketplace():
     )
 
     listings = []
-
-    create_tables()
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -579,14 +555,6 @@ def scrape_marketplace():
 
     print(
         f"\nExtracted {len(listings)} listings."
-    )
-
-    saved_count = save_scraped_listings(
-        listings
-    )
-
-    print(
-        f"Saved {saved_count} listings to database."
     )
 
     return listings
