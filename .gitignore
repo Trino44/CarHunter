@@ -14,3 +14,4 @@ debug_output.html
 Thumbs.db
 raw_listings.json
 dry_run_report.csv
+reports/

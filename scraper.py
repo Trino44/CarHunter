@@ -182,6 +182,10 @@ def extract_aria_metadata(link):
 
     title = title_part if title_part else None
 
+    # Quitar el prefijo de Facebook "Just listed, " / "Newly listed, "
+    title = re.sub(r"^(just listed|newly listed)\s*,\s*", "", title, flags=re.IGNORECASE) if title else title
+    title = title if title else None
+
     rest = before_id[price_end:]
 
     # Precio original en anuncios rebajados ("reducido de US$10,000")
@@ -341,6 +345,11 @@ def extract_listing_from_link(link, detail_page=None):
         "title": title,
         "title_raw": title,
         "price": price_int,
+        "original_price": (
+            parse_price_to_int(aria_data["original_price"])
+            if aria_data and aria_data.get("original_price")
+            else None
+        ),
         "location": location,
         "freshness": None,
         "image_urls": extract_images(link),

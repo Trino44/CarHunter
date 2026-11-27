@@ -2,7 +2,8 @@
 filters.py - Decide que anuncios se guardan en la base de datos.
 
 Reglas (en orden):
-  1. Precio dentro de MIN_PRICE..MAX_PRICE.
+  1. Precio dentro del rango (MIN_PRICE..MAX_PRICE de config, o el que
+     se pase como argumento, ej. desde `python main.py --max 5000`).
   2. Es un vehiculo: el normalizer reconocio una marca, o el titulo contiene
      una palabra de vehiculo (con limites de palabra).
   3. Marca permitida: si TARGET_BRANDS esta vacio, se aceptan TODAS las marcas.
@@ -76,8 +77,8 @@ def valid_brand(listing):
     return brand.lower().strip() in target_brands_lower
 
 
-def valid_price(listing):
-    """Valida que el precio este entre MIN_PRICE y MAX_PRICE.
+def valid_price(listing, min_price=MIN_PRICE, max_price=MAX_PRICE):
+    """Valida que el precio este entre min_price y max_price.
 
     Guarda el precio como entero en el anuncio.
     Ya no intenta sacar el precio del titulo: el scraper descarta los
@@ -90,7 +91,7 @@ def valid_price(listing):
 
     listing["price"] = price_int
 
-    return MIN_PRICE <= price_int <= MAX_PRICE
+    return min_price <= price_int <= max_price
 
 
 def valid_vehicle(listing):
@@ -109,9 +110,9 @@ def valid_vehicle(listing):
     return bool(VEHICLE_WORDS_RE.search(title))
 
 
-def filter_listing(listing):
+def filter_listing(listing, min_price=MIN_PRICE, max_price=MAX_PRICE):
     """Aplica las reglas a un anuncio. Devuelve True si se debe guardar."""
-    if not valid_price(listing):
+    if not valid_price(listing, min_price, max_price):
         return False
 
     if not valid_vehicle(listing):
@@ -128,12 +129,12 @@ def filter_listing(listing):
     return True
 
 
-def filter_listings(listings):
+def filter_listings(listings, min_price=MIN_PRICE, max_price=MAX_PRICE):
     """Filters a list of listing dictionaries and logs individual record errors."""
     results = []
     for listing in listings:
         try:
-            if filter_listing(listing):
+            if filter_listing(listing, min_price, max_price):
                 results.append(listing)
         except Exception as exc:
             item_id = listing.get("facebook_item_id", "Unknown ID")

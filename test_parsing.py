@@ -51,6 +51,11 @@ ARIA_CASES = [
         {"title": "Free car parts", "price": "Free", "original_price": None,
          "location": "El Paso, TX", "facebook_item_id": "555"},
     ),
+    (
+        "Just listed, 2019 Hyundai kona SE, US$6,500, El Paso, TX, publicación 2647188722389158",
+        {"title": "2019 Hyundai kona SE", "price": "US$6,500", "original_price": None,
+         "location": "El Paso, TX", "facebook_item_id": "2647188722389158"},
+    ),
 ]
 
 TITLE_CASES = [

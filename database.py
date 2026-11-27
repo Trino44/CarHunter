@@ -1,17 +1,23 @@
 """
 database.py - Acceso a PostgreSQL para CarHunter.
 
-Funciones publicas (usadas por main.py y scraper.py):
-    get_connection()          -> conexion psycopg2 nueva
-    create_tables()           -> crea la tabla listings si no existe
-    upsert_listing(cursor, l) -> inserta/actualiza UN anuncio (sin commit)
-    save_listing(listing)     -> guarda UN anuncio (con commit)
-    save_listings(listings)   -> guarda una lista de anuncios, devuelve cuantos se guardaron
+Funciones publicas:
+    get_connection()            -> conexion psycopg2 nueva
+    create_tables()             -> crea/actualiza tablas (listings, scrape_runs)
+    upsert_listing(cursor, l)   -> inserta/actualiza UN anuncio (sin commit)
+    save_listing(listing)       -> guarda UN anuncio (con commit)
+    save_listings(listings)     -> guarda una lista, devuelve cuantos se guardaron
+    start_run(min_p, max_p)     -> registra el inicio de una busqueda
+    finish_run(run_id, ...)     -> registra el final de una busqueda
+    fetch_latest_run()          -> ultima busqueda terminada, o None
+    fetch_run_listings(since)   -> anuncios vistos desde 'since'
+    fetch_all_listings()        -> todos los anuncios
 
 Las credenciales vienen de config.py, que a su vez las lee del archivo .env.
 """
 
 import psycopg2
+import psycopg2.extras
 
 from config import (
     DB_HOST,
@@ -25,8 +31,8 @@ from config import (
 # ---------------------------------------------------------------------------
 # Esquema
 # ---------------------------------------------------------------------------
-# Base de datos nueva: no hay migraciones heredadas del proyecto original.
-# Si en el futuro cambiamos el esquema, agregaremos migraciones explicitas.
+# CREATE ... IF NOT EXISTS + ALTER ... ADD COLUMN IF NOT EXISTS:
+# se puede ejecutar muchas veces sin perder datos.
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS listings (
@@ -63,48 +69,77 @@ CREATE TABLE IF NOT EXISTS listings (
     last_seen_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- Columnas agregadas para el reporte HTML (v2)
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS original_price INTEGER;
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS image_url TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_listings_price       ON listings (price);
 CREATE INDEX IF NOT EXISTS idx_listings_brand_model ON listings (brand, model);
 CREATE INDEX IF NOT EXISTS idx_listings_last_seen   ON listings (last_seen_at);
+
+-- Historial de busquedas: permite saber que anuncios son nuevos
+CREATE TABLE IF NOT EXISTS scrape_runs (
+    id           BIGSERIAL PRIMARY KEY,
+    started_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at  TIMESTAMPTZ,
+    min_price    INTEGER,
+    max_price    INTEGER,
+    scraped      INTEGER,
+    accepted     INTEGER,
+    saved        INTEGER
+);
 """
 
 
 # INSERT o UPDATE segun facebook_item_id.
 # COALESCE(EXCLUDED.x, listings.x): si el dato nuevo viene vacio (NULL),
 # se conserva el que ya estaba guardado.
+# original_price NO usa COALESCE: si el vendedor quita la rebaja, debe desaparecer.
 # first_seen_at nunca se toca en un UPDATE; last_seen_at se actualiza siempre.
 UPSERT_SQL = """
 INSERT INTO listings (
     facebook_item_id, url,
-    title, price, location, description,
+    title, price, original_price, location, description,
     year, brand, model, trim_level, mileage, transmission, fuel_type,
     title_status, condition,
-    detail_text
+    detail_text, image_url
 )
 VALUES (
     %(facebook_item_id)s, %(url)s,
-    %(title)s, %(price)s, %(location)s, %(description)s,
+    %(title)s, %(price)s, %(original_price)s, %(location)s, %(description)s,
     %(year)s, %(brand)s, %(model)s, %(trim_level)s, %(mileage)s, %(transmission)s, %(fuel_type)s,
     %(title_status)s, %(condition)s,
-    %(detail_text)s
+    %(detail_text)s, %(image_url)s
 )
 ON CONFLICT (facebook_item_id) DO UPDATE SET
-    url          = EXCLUDED.url,
-    title        = COALESCE(EXCLUDED.title,        listings.title),
-    price        = COALESCE(EXCLUDED.price,        listings.price),
-    location     = COALESCE(EXCLUDED.location,     listings.location),
-    description  = COALESCE(EXCLUDED.description,  listings.description),
-    year         = COALESCE(EXCLUDED.year,         listings.year),
-    brand        = COALESCE(EXCLUDED.brand,        listings.brand),
-    model        = COALESCE(EXCLUDED.model,        listings.model),
-    trim_level   = COALESCE(EXCLUDED.trim_level,   listings.trim_level),
-    mileage      = COALESCE(EXCLUDED.mileage,      listings.mileage),
-    transmission = COALESCE(EXCLUDED.transmission, listings.transmission),
-    fuel_type    = COALESCE(EXCLUDED.fuel_type,    listings.fuel_type),
-    title_status = COALESCE(EXCLUDED.title_status, listings.title_status),
-    condition    = COALESCE(EXCLUDED.condition,    listings.condition),
-    detail_text  = COALESCE(EXCLUDED.detail_text,  listings.detail_text),
-    last_seen_at = NOW();
+    url            = EXCLUDED.url,
+    title          = COALESCE(EXCLUDED.title,        listings.title),
+    price          = COALESCE(EXCLUDED.price,        listings.price),
+    original_price = EXCLUDED.original_price,
+    location       = COALESCE(EXCLUDED.location,     listings.location),
+    description    = COALESCE(EXCLUDED.description,  listings.description),
+    year           = COALESCE(EXCLUDED.year,         listings.year),
+    brand          = COALESCE(EXCLUDED.brand,        listings.brand),
+    model          = COALESCE(EXCLUDED.model,        listings.model),
+    trim_level     = COALESCE(EXCLUDED.trim_level,   listings.trim_level),
+    mileage        = COALESCE(EXCLUDED.mileage,      listings.mileage),
+    transmission   = COALESCE(EXCLUDED.transmission, listings.transmission),
+    fuel_type      = COALESCE(EXCLUDED.fuel_type,    listings.fuel_type),
+    title_status   = COALESCE(EXCLUDED.title_status, listings.title_status),
+    condition      = COALESCE(EXCLUDED.condition,    listings.condition),
+    detail_text    = COALESCE(EXCLUDED.detail_text,  listings.detail_text),
+    image_url      = COALESCE(EXCLUDED.image_url,    listings.image_url),
+    last_seen_at   = NOW();
+"""
+
+
+# Columnas que se leen para el reporte.
+LISTING_COLUMNS = """
+    facebook_item_id, url,
+    title, price, original_price, location, description,
+    year, brand, model, trim_level, mileage, transmission, fuel_type,
+    title_status, condition, detail_text, image_url,
+    first_seen_at, last_seen_at
 """
 
 
@@ -123,7 +158,7 @@ def get_connection():
 
 
 def create_tables():
-    """Crea la tabla listings y sus indices si no existen.
+    """Crea o actualiza las tablas. Es seguro ejecutarlo muchas veces.
 
     Si algo falla, lanza la excepcion (no la oculta), para que el problema
     sea visible en lugar de que el programa siga sin poder guardar.
@@ -149,7 +184,7 @@ def _to_int(value):
     """Convierte a int de forma estricta. Devuelve None si no es un numero limpio.
 
     No intenta interpretar textos como "$6,700" o "123K miles": eso le
-    corresponde al normalizer. Aqui solo aceptamos valores ya limpios.
+    corresponde al scraper/normalizer. Aqui solo aceptamos valores ya limpios.
     """
     if value is None or isinstance(value, bool):
         return None
@@ -170,6 +205,22 @@ def _clean_text(value):
         return None
     text = str(value).strip()
     return text or None
+
+
+def _first_image(listing):
+    """Primera imagen del anuncio: image_url o el primer elemento de image_urls."""
+    image = listing.get("image_url")
+
+    if not image:
+        images = listing.get("image_urls") or []
+        image = images[0] if images else None
+
+    image = _clean_text(image)
+
+    if image and image.startswith("https://"):
+        return image
+
+    return None
 
 
 def _build_params(listing):
@@ -193,6 +244,7 @@ def _build_params(listing):
         "url": url,
         "title": _clean_text(title),
         "price": _to_int(listing.get("price")),
+        "original_price": _to_int(listing.get("original_price")),
         "location": _clean_text(listing.get("location")),
         "description": _clean_text(listing.get("description")),
         "year": _to_int(listing.get("year")),
@@ -205,6 +257,7 @@ def _build_params(listing):
         "title_status": _clean_text(listing.get("title_status")),
         "condition": _clean_text(listing.get("condition")),
         "detail_text": _clean_text(listing.get("detail_text")),
+        "image_url": _first_image(listing),
     }
 
 
@@ -259,3 +312,109 @@ def save_listings(listings):
         connection.close()
 
     return saved
+
+
+# ---------------------------------------------------------------------------
+# Historial de busquedas
+# ---------------------------------------------------------------------------
+
+def start_run(min_price, max_price):
+    """Registra el inicio de una busqueda.
+
+    Devuelve (run_id, started_at). started_at es la hora del servidor de
+    PostgreSQL: los anuncios con first_seen_at >= started_at son nuevos.
+    """
+    connection = get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO scrape_runs (min_price, max_price)
+                VALUES (%s, %s)
+                RETURNING id, started_at;
+                """,
+                (min_price, max_price),
+            )
+            run_id, started_at = cursor.fetchone()
+        connection.commit()
+        return run_id, started_at
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def finish_run(run_id, scraped, accepted, saved):
+    """Registra el final de una busqueda con sus conteos."""
+    connection = get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE scrape_runs
+                SET finished_at = NOW(),
+                    scraped = %s,
+                    accepted = %s,
+                    saved = %s
+                WHERE id = %s;
+                """,
+                (scraped, accepted, saved, run_id),
+            )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def _fetch_dicts(sql, params=None):
+    connection = get_connection()
+    try:
+        with connection.cursor(
+            cursor_factory=psycopg2.extras.RealDictCursor
+        ) as cursor:
+            cursor.execute(sql, params)
+            return [dict(row) for row in cursor.fetchall()]
+    finally:
+        connection.close()
+
+
+def fetch_latest_run():
+    """Ultima busqueda terminada (dict), o None si no hay ninguna."""
+    rows = _fetch_dicts(
+        """
+        SELECT id, started_at, finished_at, min_price, max_price,
+               scraped, accepted, saved
+        FROM scrape_runs
+        WHERE finished_at IS NOT NULL
+        ORDER BY started_at DESC
+        LIMIT 1;
+        """
+    )
+    return rows[0] if rows else None
+
+
+def fetch_run_listings(since):
+    """Anuncios vistos (insertados o actualizados) desde 'since'."""
+    return _fetch_dicts(
+        f"""
+        SELECT {LISTING_COLUMNS}
+        FROM listings
+        WHERE last_seen_at >= %s
+        ORDER BY price ASC NULLS LAST;
+        """,
+        (since,),
+    )
+
+
+def fetch_all_listings():
+    """Todos los anuncios guardados."""
+    return _fetch_dicts(
+        f"""
+        SELECT {LISTING_COLUMNS}
+        FROM listings
+        ORDER BY price ASC NULLS LAST;
+        """
+    )
