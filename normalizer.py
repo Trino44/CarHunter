@@ -42,6 +42,36 @@ BRAND_ALIASES = {
     "subaru": [
         "subaru",
     ],
+
+    # --- Marcas comunes en EE. UU. ---
+    "ford": ["ford"],
+    "chevrolet": ["chevrolet", "chevy"],
+    "gmc": ["gmc"],
+    "buick": ["buick"],
+    "cadillac": ["cadillac"],
+    "dodge": ["dodge"],
+    "ram": ["ram"],
+    "jeep": ["jeep"],
+    "chrysler": ["chrysler"],
+    "lincoln": ["lincoln"],
+    "mercury": ["mercury"],
+    "pontiac": ["pontiac"],
+    "saturn": ["saturn"],
+    "hyundai": ["hyundai"],
+    "genesis": ["genesis"],
+    "kia": ["kia"],
+    "mazda": ["mazda"],
+    "volkswagen": ["volkswagen", "vw"],
+    "volvo": ["volvo"],
+    "acura": ["acura"],
+    "lexus": ["lexus"],
+    "scion": ["scion"],
+    "audi": ["audi"],
+    "land rover": ["land rover", "range rover"],
+    "porsche": ["porsche"],
+    "tesla": ["tesla"],
+    "fiat": ["fiat"],
+    "mini": ["mini cooper", "mini"],
 }
 
 
@@ -143,6 +173,7 @@ MODEL_ALIASES = {
         "pilot": [
             "pilot",
         ],
+        "hr-v": ["hr-v", "hrv"],
     },
 
     "mitsubishi": {
@@ -282,6 +313,47 @@ MODEL_ALIASES = {
         "x6": [
             "x6",
         ],
+    },
+
+    # --- Modelos de marcas de EE. UU. ---
+    "ford": {
+        "f-150": ["f-150", "f150", "f 150"],
+        "f-250": ["f-250", "f250", "f 250"],
+        "f-350": ["f-350", "f350", "f 350"],
+    },
+
+    "jeep": {
+        "grand cherokee": ["grand cherokee"],
+    },
+
+    "dodge": {
+        "grand caravan": ["grand caravan"],
+    },
+
+    "chrysler": {
+        "town & country": ["town & country", "town and country"],
+    },
+
+    "land rover": {
+        "range rover sport": ["range rover sport"],
+        "range rover evoque": ["range rover evoque", "evoque"],
+        "range rover": ["range rover"],
+        "discovery sport": ["discovery sport"],
+    },
+
+    "mazda": {
+        "mx-5": ["mx-5", "mx5", "miata"],
+        "cx-5": ["cx-5", "cx5"],
+        "cx-9": ["cx-9", "cx9"],
+        "cx-30": ["cx-30", "cx30"],
+    },
+
+    "hyundai": {
+        "santa fe": ["santa fe"],
+    },
+
+    "gmc": {
+        "yukon xl": ["yukon xl"],
     },
 }
 
@@ -495,6 +567,30 @@ def extract_model(
                 match.group(1)
                 + match.group(2)
             ).lower()
+
+    # Fallback generico (EE. UU.): la palabra que sigue a la marca en el titulo.
+    # "2016 ford explorer" -> "explorer"
+    brand_words = sorted(
+        set(list(BRAND_ALIASES.get(brand, [])) + [brand]),
+        key=len,
+        reverse=True,
+    )
+
+    for alias in brand_words:
+
+        match = re.search(
+            r"(?<![a-z0-9])"
+            + re.escape(alias.lower())
+            + r"\s+([a-z0-9][a-z0-9\-]*)",
+            text,
+        )
+
+        if match:
+
+            word = match.group(1)
+
+            if not re.fullmatch(r"(19|20)\d{2}", word):
+                return word
 
     return None
 

@@ -78,16 +78,10 @@ SCROLL_DELAY = float(
 # VEHICLE FILTERS
 # ============================================================
 
-TARGET_BRANDS = {
-    "mercedes",
-    "bmw",
-    "honda",
-    "toyota",
-    "nissan",
-    "infiniti",
-    "mitsubishi",
-    "subaru",
-}
+# Lista blanca de marcas.
+# Vacio = se aceptan TODAS las marcas (recomendado mientras exploramos el mercado).
+# Para limitar, agrega marcas en minusculas, ej: {"toyota", "honda", "nissan"}
+TARGET_BRANDS = set()
 
 
 # ============================================================

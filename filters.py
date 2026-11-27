@@ -1,3 +1,14 @@
+"""
+filters.py - Decide que anuncios se guardan en la base de datos.
+
+Reglas (en orden):
+  1. Precio dentro de MIN_PRICE..MAX_PRICE.
+  2. Es un vehiculo: el normalizer reconocio una marca, o el titulo contiene
+     una palabra de vehiculo (con limites de palabra).
+  3. Marca permitida: si TARGET_BRANDS esta vacio, se aceptan TODAS las marcas.
+  4. URL de Marketplace valida.
+"""
+
 import re
 from datetime import date
 
@@ -5,6 +16,15 @@ from config import (
     TARGET_BRANDS,
     MIN_PRICE,
     MAX_PRICE,
+)
+
+
+# Palabras de vehiculo con limites de palabra: "car" no coincide con "card"
+# ni "van" con "advance".
+VEHICLE_WORDS_RE = re.compile(
+    r"\b(car|sedan|suv|coupe|wagon|hatchback|pickup|truck|van|minivan|"
+    r"convertible|4x4|4wd|awd)\b",
+    re.IGNORECASE,
 )
 
 
@@ -40,7 +60,14 @@ def extract_int_price(text):
 
 
 def valid_brand(listing):
-    """Checks if the listing has a brand matching configured TARGET_BRANDS."""
+    """Marca permitida segun TARGET_BRANDS.
+
+    Si TARGET_BRANDS esta vacio, se aceptan todas las marcas (opcion A).
+    Si tiene marcas, solo pasan esas (opcion B, lista blanca).
+    """
+    if not TARGET_BRANDS:
+        return True
+
     brand = listing.get("brand")
     if not brand:
         return False
@@ -50,39 +77,26 @@ def valid_brand(listing):
 
 
 def valid_price(listing):
-    """
-    Validates whether the price falls within MIN_PRICE and MAX_PRICE.
-    Handles fallbacks if raw price was misplaced into title fields.
-    """
-    raw_price = listing.get("price")
-    title_raw = (
-        listing.get("title_clean")
-        or listing.get("title_raw")
-        or listing.get("title")
-        or ""
-    )
+    """Valida que el precio este entre MIN_PRICE y MAX_PRICE.
 
-    price_int = extract_int_price(raw_price)
-
-    # Fallback check if price string leaked into the title column
-    if price_int is None and title_raw:
-        price_int = extract_int_price(title_raw)
+    Guarda el precio como entero en el anuncio.
+    Ya no intenta sacar el precio del titulo: el scraper descarta los
+    anuncios sin precio, y ese respaldo podia confundir el ano con el precio.
+    """
+    price_int = extract_int_price(listing.get("price"))
 
     if price_int is None:
         return False
 
-    # Store normalized integer price back into record
     listing["price"] = price_int
 
     return MIN_PRICE <= price_int <= MAX_PRICE
 
 
 def valid_vehicle(listing):
-    """
-    Validates that the listing represents a vehicle based on brand
-    or vehicle-related keywords in the title.
-    """
-    if valid_brand(listing):
+    """Es un vehiculo si el normalizer reconocio una marca o si el titulo
+    contiene una palabra de vehiculo."""
+    if listing.get("brand"):
         return True
 
     title = (
@@ -90,22 +104,20 @@ def valid_vehicle(listing):
         or listing.get("title_raw")
         or listing.get("title")
         or ""
-    ).lower()
+    )
 
-    vehicle_words = [
-        "car", "sedan", "suv", "coupe", "wagon",
-        "hatchback", "pickup", "truck", "van", "4x4", "4wd", "awd"
-    ]
-
-    return any(word in title for word in vehicle_words)
+    return bool(VEHICLE_WORDS_RE.search(title))
 
 
 def filter_listing(listing):
-    """Applies quality criteria and URL validation to a single listing."""
+    """Aplica las reglas a un anuncio. Devuelve True si se debe guardar."""
     if not valid_price(listing):
         return False
 
     if not valid_vehicle(listing):
+        return False
+
+    if not valid_brand(listing):
         return False
 
     url = listing.get("url")
