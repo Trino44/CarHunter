@@ -91,21 +91,54 @@ def parse_price_to_int(raw_price_str):
 
 
 def is_price_string(text):
-    """Detect whether a string is a price label rather than a title."""
+    """Detect whether a string is a price label rather than a title.
+
+    Acepta formatos de EE. UU.: "US$4,800", "$4,800", "USD 4800", "4800",
+    y "Free"/"Gratis".
+    """
     if not text:
         return True
 
     clean = text.strip().upper()
 
+    if clean in {"FREE", "GRATIS"}:
+        return True
+
     return bool(
         re.match(
-            r"^(USD|\$)?\s*[\d,.]+$",
+            r"^(?:USD|US\$|\$)?\s*[\d,.]+$",
             clean,
         )
     )
 
 
+# Precio en dolares: "US$9,500", "$9,500", "USD$9,500", "US$ 9,500.00"
+ARIA_PRICE_RE = re.compile(
+    r"(?:USD|US)?\s?\$\s?\d+(?:,\d{3})*(?:\.\d+)?",
+    re.IGNORECASE,
+)
+
+# "Free"/"Gratis" solo cuando es un segmento completo entre comas
+ARIA_FREE_RE = re.compile(
+    r"(?:^|,)\s*(free|gratis)\s*(?=,|$)",
+    re.IGNORECASE,
+)
+
+# Ultimo segmento: "<palabra en cualquier idioma> <digitos>"
+# (listing / publicación / anuncio ...)
+ARIA_ID_RE = re.compile(
+    r",\s*[^\d,]*?(\d+)\s*$",
+)
+
+
 def extract_aria_metadata(link):
+    """Parse the card aria-label.
+
+    Formato observado en El Paso (interfaz en espanol):
+      "<titulo>, US$<precio>[, reducido de US$<original>], <ciudad>, <estado>, publicación <id>"
+    Independiente del idioma de la palabra final.
+    Devuelve None si el aria no existe o no tiene id y precio.
+    """
     try:
         aria = link.get_attribute("aria-label")
     except Exception:
@@ -116,54 +149,63 @@ def extract_aria_metadata(link):
 
     aria = aria.strip()
 
-    id_match = re.search(
-        r",?\s*listing\s+(\d+)\s*$",
-        aria,
-        re.IGNORECASE,
-    )
+    id_match = ARIA_ID_RE.search(aria)
 
     if not id_match:
         return None
 
     item_id = id_match.group(1)
 
-    before_listing = (
-        aria[:id_match.start()].strip()
-    )
+    before_id = aria[:id_match.start()].strip()
 
-    price_match = re.search(
-        r"(\$[\d,]+(?:\.\d+)?|USD[\d,]+(?:\.\d+)?|Free)",
-        before_listing,
-        re.IGNORECASE,
-    )
+    price_match = ARIA_PRICE_RE.search(before_id)
 
-    if not price_match:
-        return None
+    if price_match:
+        price = price_match.group(0).strip()
+        price_start = price_match.start()
+        price_end = price_match.end()
+    else:
+        free_match = ARIA_FREE_RE.search(before_id)
 
-    price = price_match.group(1).strip()
+        if not free_match:
+            return None
+
+        price = free_match.group(1).strip()
+        price_start = free_match.start(1)
+        price_end = free_match.end(1)
 
     title_part = (
-        before_listing[:price_match.start()]
+        before_id[:price_start]
         .rstrip(" ,")
         .strip()
     )
 
     title = title_part if title_part else None
 
-    location_part = (
-        before_listing[price_match.end():]
-        .strip(" ,")
-    )
+    rest = before_id[price_end:]
 
-    location = (
-        location_part
-        if location_part
+    # Precio original en anuncios rebajados ("reducido de US$10,000")
+    original_match = ARIA_PRICE_RE.search(rest)
+
+    original_price = (
+        original_match.group(0).strip()
+        if original_match
         else None
     )
+
+    # Quitar el segmento del precio original para dejar solo la ubicacion
+    location_part = re.sub(
+        r",?\s*[^,$]*\$\s?\d+(?:,\d{3})*(?:\.\d+)?",
+        "",
+        rest,
+    ).strip(" ,")
+
+    location = location_part if location_part else None
 
     return {
         "title": title,
         "price": price,
+        "original_price": original_price,
         "location": location,
         "facebook_item_id": item_id,
     }
@@ -196,8 +238,9 @@ def find_title(lines, price_raw):
         }:
             continue
 
+        # Millaje: "123K miles", "123,000 mi", "45 km", "80K millas"
         if re.search(
-            r"^\d+\s*(KM|KMS|MILES|MI)$",
+            r"^[\d,.]+\s*K?\s*(KM|KMS|MILES|MI|MILLAS)$",
             upper,
         ):
             continue
