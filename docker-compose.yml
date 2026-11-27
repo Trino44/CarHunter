@@ -1,44 +1,29 @@
+# CarHunter - Base de datos PostgreSQL local
+# Separada del contenedor de TRION (trion-postgres usa el puerto 5432).
+# CarHunter usa el puerto 5433 en tu PC.
+# Las credenciales se leen del archivo .env (no se sube a git).
+
+name: carhunter
+
 services:
   db:
     image: postgres:15-alpine
-    container_name: car_db
+    container_name: carhunter-postgres
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: car_deals
+      POSTGRES_USER: ${DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:${DB_PORT}:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - carhunter_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d car_deals"]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
       interval: 5s
       timeout: 5s
       retries: 10
 
-  scraper:
-    build: .
-    container_name: car_scraper
-    environment:
-      DB_HOST: db
-      DB_PORT: 5432
-      DB_NAME: car_deals
-      DB_USER: postgres
-      DB_PASSWORD: postgres
-      HEADLESS: "true"
-      BEIRUT_LOCATION_ID: "100246723350243"
-      VEHICLE_CATEGORY_ID: "546583916084032"
-      AUTH_STATE_FILE: "/app/auth_state.json"
-      MIN_PRICE: "1000"
-      MAX_PRICE: "7000"
-      SCROLL_COUNT: "15"
-      SCROLL_DISTANCE: "3500"
-      SCROLL_DELAY: "2.5"
-    depends_on:
-      db:
-        condition: service_healthy
-    volumes:
-      - .:/app
-
 volumes:
-  pgdata:
+  carhunter_pgdata:
+    name: carhunter_pgdata
