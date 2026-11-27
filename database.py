@@ -12,6 +12,7 @@ Funciones publicas:
     fetch_latest_run()          -> ultima busqueda terminada, o None
     fetch_run_listings(since)   -> anuncios vistos desde 'since'
     fetch_all_listings()        -> todos los anuncios
+    fetch_ids_with_details(ids) -> cuales de esos ids ya tienen pagina de detalle
 
 Las credenciales vienen de config.py, que a su vez las lee del archivo .env.
 """
@@ -418,3 +419,28 @@ def fetch_all_listings():
         ORDER BY price ASC NULLS LAST;
         """
     )
+
+
+def fetch_ids_with_details(facebook_item_ids):
+    """De la lista de ids, devuelve el conjunto de los que YA tienen detalle
+    guardado (detail_text no vacio). Sirve para no volver a visitarlos."""
+    ids = [str(item_id) for item_id in facebook_item_ids if item_id]
+
+    if not ids:
+        return set()
+
+    connection = get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT facebook_item_id
+                FROM listings
+                WHERE facebook_item_id = ANY(%s)
+                  AND detail_text IS NOT NULL;
+                """,
+                (ids,),
+            )
+            return {row[0] for row in cursor.fetchall()}
+    finally:
+        connection.close()

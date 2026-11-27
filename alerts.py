@@ -9,6 +9,7 @@ Niveles:
     "danger"  -> rojo     (titulo problematico, falla mecanica)
     "warning" -> amarillo (posible enganche / precio senuelo)
     "good"    -> verde    (precio rebajado)
+    "info"    -> azul     (dato util, no es problema: p. ej. ofrece financiamiento)
 
 Uso:
     from alerts import compute_alerts
@@ -35,21 +36,28 @@ SUSPICIOUS_PRICE_FLOORS = [
     (12, 2000),
 ]
 
-# Frases que indican que el precio publicado es enganche o financiamiento.
+# Frases que indican que el precio publicado es enganche o pago parcial.
 BAIT_KEYWORDS = [
     "down payment",
     "down pmt",
     "enganche",
     "buy here pay here",
     "bhph",
-    "financing available",
-    "financing",
-    "financiamiento",
-    "se financia",
     "monthly payment",
     "pagos semanales",
     "pagos mensuales",
     "weekly payments",
+]
+
+# Frases de financiamiento: muchos dealers lo ofrecen aunque el precio sea real.
+# Solo generan un aviso informativo; si ADEMAS el precio es muy bajo para el
+# ano, refuerzan la alerta de posible enganche.
+FINANCING_KEYWORDS = [
+    "financing available",
+    "financing",
+    "financiamiento",
+    "se financia",
+    "fast approvals",
     "no credit check",
     "sin credito",
     "w.a.c",
@@ -91,6 +99,9 @@ MECHANICAL_KEYWORDS = [
     "no corre",
     "doesnt start",
     "does not start",
+    "will not turn on",
+    "wont turn on",
+    "doesnt turn on",
     "wont start",
     "will not start",
     "not running",
@@ -232,8 +243,10 @@ def compute_alerts(listing, current_year=None):
 
     # --- Posible enganche (warning) ---
     bait_keyword = find_keyword(search_text, BAIT_KEYWORDS)
+    financing_keyword = find_keyword(search_text, FINANCING_KEYWORDS)
     age = (current_year - year) if isinstance(year, int) else None
     floor = price_floor_for_age(age)
+    price_too_low = isinstance(price, int) and floor is not None and price < floor
 
     if bait_keyword:
         alerts.append(_alert(
@@ -242,13 +255,20 @@ def compute_alerts(listing, current_year=None):
             "Posible enganche",
             f'El texto menciona "{bait_keyword}". El precio real puede ser mayor.',
         ))
-    elif isinstance(price, int) and floor is not None and price < floor:
-        alerts.append(_alert(
-            "bait",
-            "warning",
-            "Posible enganche",
+    elif price_too_low:
+        detail = (
             f"${price:,} es muy bajo para un {year}. "
-            "Puede ser enganche, mensualidad o fraude.",
+            "Puede ser enganche, mensualidad o fraude."
+        )
+        if financing_keyword:
+            detail += f' Ademas menciona "{financing_keyword}".'
+        alerts.append(_alert("bait", "warning", "Posible enganche", detail))
+    elif financing_keyword:
+        alerts.append(_alert(
+            "financing",
+            "info",
+            "Ofrece financiamiento",
+            "Probablemente es un dealer. Confirma que el precio publicado es el precio de contado.",
         ))
 
     # --- Rebajado (good) ---

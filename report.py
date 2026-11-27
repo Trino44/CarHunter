@@ -303,10 +303,13 @@ select option{color:#0b1020}
 .alert.warning b{color:var(--warning)}
 .alert.good{background:rgba(80,240,170,.11);border-color:rgba(111,242,180,.26)}
 .alert.good b{color:var(--good)}
+.alert.info{background:rgba(120,190,255,.11);border-color:rgba(143,208,255,.26)}
+.alert.info b{color:var(--accent)}
 .dot{width:8px;height:8px;border-radius:50%;margin-top:4px;flex:none;box-shadow:0 0 10px currentColor}
 .danger .dot{background:var(--danger);color:var(--danger)}
 .warning .dot{background:var(--warning);color:var(--warning)}
 .good .dot{background:var(--good);color:var(--good)}
+.info .dot{background:var(--accent);color:var(--accent)}
 .foot{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 6px 4px;margin-top:auto}
 .seen{font-size:12px;color:var(--faint)}
 a.btn{white-space:nowrap;flex:none;display:inline-flex;align-items:center;gap:6px;text-decoration:none;color:var(--text);font-weight:650;font-size:13px;
