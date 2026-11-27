@@ -1,3 +1,4 @@
+
 import os
 import re
 import time
@@ -10,7 +11,7 @@ from playwright.sync_api import (
 
 from config import (
     FACEBOOK_BASE_URL,
-    BEIRUT_LOCATION_ID,
+    MARKETPLACE_LOCATION,
     VEHICLE_CATEGORY_ID,
     AUTH_STATE_FILE,
     HEADLESS,
@@ -26,10 +27,14 @@ from database import (
 )
 
 
+# ============================================================
+# FACEBOOK MARKETPLACE URL - EL PASO, TEXAS
+# ============================================================
+
 MARKETPLACE_URL = (
     f"{FACEBOOK_BASE_URL}"
     f"/marketplace/"
-    f"{BEIRUT_LOCATION_ID}"
+    f"{MARKETPLACE_LOCATION}"
     f"/search"
     f"?query=Vehicles"
     f"&category_id={VEHICLE_CATEGORY_ID}"
@@ -44,8 +49,10 @@ MARKETPLACE_URL = (
 def normalize_url(href):
     if not href:
         return None
+
     if href.startswith("/"):
         href = FACEBOOK_BASE_URL.rstrip("/") + href
+
     href = href.split("?")[0]
     return href.rstrip("/")
 
@@ -53,33 +60,54 @@ def normalize_url(href):
 def extract_item_id(url):
     if not url:
         return None
-    match = re.search(r"/marketplace/item/(\d+)", url)
+
+    match = re.search(
+        r"/marketplace/item/(\d+)",
+        url,
+    )
+
     return match.group(1) if match else None
 
 
 def clean_lines(text):
     if not text:
         return []
-    return [line.strip() for line in text.split("\n") if line.strip()]
+
+    return [
+        line.strip()
+        for line in text.split("\n")
+        if line.strip()
+    ]
 
 
 def parse_price_to_int(raw_price_str):
-    """Converts price strings like 'LBP6,700' or '$115,000' to integer values."""
+    """Convert US price strings like '$6,700' to integer USD."""
     if not raw_price_str:
         return None
+
     text = str(raw_price_str).strip().lower()
+
     if "free" in text:
         return 0
+
     digits = re.sub(r"[^\d]", "", text)
+
     return int(digits) if digits else None
 
 
 def is_price_string(text):
-    """Detects whether a string is actually a price label rather than a title."""
+    """Detect whether a string is a price label rather than a title."""
     if not text:
         return True
+
     clean = text.strip().upper()
-    return bool(re.match(r"^(LBP|USD|\$|L\.L|\bLL\b)?\s*[\d,.]+$", clean))
+
+    return bool(
+        re.match(
+            r"^(USD|\$)?\s*[\d,.]+$",
+            clean,
+        )
+    )
 
 
 def extract_aria_metadata(link):
@@ -92,15 +120,24 @@ def extract_aria_metadata(link):
         return None
 
     aria = aria.strip()
-    id_match = re.search(r",?\s*listing\s+(\d+)\s*$", aria, re.IGNORECASE)
+
+    id_match = re.search(
+        r",?\s*listing\s+(\d+)\s*$",
+        aria,
+        re.IGNORECASE,
+    )
+
     if not id_match:
         return None
 
     item_id = id_match.group(1)
-    before_listing = aria[:id_match.start()].strip()
+
+    before_listing = (
+        aria[:id_match.start()].strip()
+    )
 
     price_match = re.search(
-        r"(LBP[\d,]+(?:\.\d+)?|\$[\d,]+(?:\.\d+)?|USD[\d,]+(?:\.\d+)?|Free)",
+        r"(\$[\d,]+(?:\.\d+)?|USD[\d,]+(?:\.\d+)?|Free)",
         before_listing,
         re.IGNORECASE,
     )
@@ -109,11 +146,25 @@ def extract_aria_metadata(link):
         return None
 
     price = price_match.group(1).strip()
-    title_part = before_listing[:price_match.start()].rstrip(" ,").strip()
+
+    title_part = (
+        before_listing[:price_match.start()]
+        .rstrip(" ,")
+        .strip()
+    )
+
     title = title_part if title_part else None
 
-    location_part = before_listing[price_match.end():].strip(" ,")
-    location = location_part if location_part else None
+    location_part = (
+        before_listing[price_match.end():]
+        .strip(" ,")
+    )
+
+    location = (
+        location_part
+        if location_part
+        else None
+    )
 
     return {
         "title": title,
@@ -126,11 +177,11 @@ def extract_aria_metadata(link):
 def find_price(lines):
     for line in lines:
         upper = line.upper()
-        if "LBP" in upper or "L.L" in upper or re.search(r"\bLL\b", upper):
+
+        if "$" in line or "USD" in upper:
             if re.search(r"\d", line):
                 return line
-        if "$" in line or "USD" in upper:
-            return line
+
     return None
 
 
@@ -140,10 +191,20 @@ def find_title(lines, price_raw):
             continue
 
         upper = line.upper()
-        if upper in {"JUST LISTED", "NEWLY LISTED", "CREATE NEW LISTING", "VEHICLES", "VEHICLE"}:
+
+        if upper in {
+            "JUST LISTED",
+            "NEWLY LISTED",
+            "CREATE NEW LISTING",
+            "VEHICLES",
+            "VEHICLE",
+        }:
             continue
 
-        if re.search(r"^\d+\s*(KM|KMS|MILES|MI)$", upper):
+        if re.search(
+            r"^\d+\s*(KM|KMS|MILES|MI)$",
+            upper,
+        ):
             continue
 
         if len(line) >= 3:
@@ -154,51 +215,84 @@ def find_title(lines, price_raw):
 
 def extract_images(link):
     images = []
+
     try:
         imgs = link.locator("img")
+
         for i in range(min(imgs.count(), 10)):
             try:
                 src = imgs.nth(i).get_attribute("src")
+
                 if src and src not in images:
                     images.append(src)
+
             except Exception:
                 continue
+
     except Exception:
         pass
+
     return images
 
 
 def extract_listing_from_link(link, detail_page=None):
-    href = normalize_url(link.get_attribute("href"))
+    href = normalize_url(
+        link.get_attribute("href")
+    )
+
     if not href or "/marketplace/item/" not in href:
         return None
 
     item_id = extract_item_id(href)
+
     if not item_id:
         return None
 
     aria_data = extract_aria_metadata(link)
 
     try:
-        text = link.inner_text(timeout=5000).strip()
+        text = link.inner_text(
+            timeout=5000
+        ).strip()
+
     except Exception:
         text = ""
 
     lines = clean_lines(text)
 
-    raw_price = aria_data.get("price") if aria_data else None
+    raw_price = (
+        aria_data.get("price")
+        if aria_data
+        else None
+    )
+
     if not raw_price:
         raw_price = find_price(lines)
 
-    price_int = parse_price_to_int(raw_price)
+    price_int = parse_price_to_int(
+        raw_price
+    )
+
     if price_int is None:
         return None
 
-    location = aria_data.get("location") if aria_data else None
+    location = (
+        aria_data.get("location")
+        if aria_data
+        else None
+    )
 
-    title = aria_data.get("title") if aria_data else None
+    title = (
+        aria_data.get("title")
+        if aria_data
+        else None
+    )
+
     if not title:
-        title = find_title(lines, raw_price)
+        title = find_title(
+            lines,
+            raw_price,
+        )
 
     if title and is_price_string(title):
         title = None
@@ -213,89 +307,212 @@ def extract_listing_from_link(link, detail_page=None):
         "freshness": None,
         "image_urls": extract_images(link),
         "body_text": text,
-        "scraped_at": datetime.now(timezone.utc).isoformat(),
+        "scraped_at": datetime.now(
+            timezone.utc
+        ).isoformat(),
     }
 
 
+# ============================================================
+# FACEBOOK SESSION
+# ============================================================
+
 def check_login(page):
     url = page.url.lower()
-    return "login" not in url and "checkpoint" not in url
+
+    return (
+        "login" not in url
+        and "checkpoint" not in url
+    )
 
 
 def print_page_status(page):
-    print("\n" + "=" * 70 + "\nFACEBOOK MARKETPLACE STATUS\n" + "=" * 70)
+    print(
+        "\n"
+        + "=" * 70
+        + "\nFACEBOOK MARKETPLACE STATUS\n"
+        + "=" * 70
+    )
+
     print("Current URL:", page.url)
 
 
+# ============================================================
+# SORT LISTINGS
+# ============================================================
+
 def try_newest_sort(page):
-    print("\nTrying to select newest listings...")
-    candidates = ["Sort by", "Date listed", "Newest", "Newly listed"]
+    print(
+        "\nTrying to select newest listings..."
+    )
+
+    candidates = [
+        "Sort by",
+        "Date listed",
+        "Newest",
+        "Newly listed",
+    ]
+
     for text in candidates:
         try:
-            locator = page.get_by_text(text, exact=True)
+            locator = page.get_by_text(
+                text,
+                exact=True,
+            )
+
             if locator.count() > 0:
-                locator.first.click(timeout=3000)
+                locator.first.click(
+                    timeout=3000
+                )
+
                 time.sleep(1)
+
         except Exception:
             continue
 
-    newest_candidates = ["Newest", "Date listed: Newest", "Newly listed", "Today"]
+    newest_candidates = [
+        "Newest",
+        "Date listed: Newest",
+        "Newly listed",
+        "Today",
+    ]
+
     for text in newest_candidates:
         try:
-            locator = page.get_by_text(text, exact=True)
+            locator = page.get_by_text(
+                text,
+                exact=True,
+            )
+
             if locator.count():
-                locator.first.click(timeout=3000)
-                print("Newest option selected:", text)
+                locator.first.click(
+                    timeout=3000
+                )
+
+                print(
+                    "Newest option selected:",
+                    text,
+                )
+
                 time.sleep(3)
+
                 return True
+
         except Exception:
             continue
+
     return False
 
+
+# ============================================================
+# DATABASE
+# ============================================================
 
 def save_scraped_listings(listings):
     if not listings:
         print("\nNo listings to save.")
         return 0
+
     try:
         return save_listings(listings)
+
     except Exception as exc:
         print("\nDATABASE ERROR:", exc)
         return 0
 
 
+# ============================================================
+# MAIN SCRAPER
+# ============================================================
+
 def scrape_marketplace():
+    if not MARKETPLACE_LOCATION:
+        raise RuntimeError(
+            "MARKETPLACE_LOCATION is missing. "
+            "Configure a US Marketplace location in .env."
+        )
+
     if not os.path.exists(AUTH_STATE_FILE):
-        raise RuntimeError(f"Session file missing: {AUTH_STATE_FILE}")
+        raise RuntimeError(
+            f"Session file missing: {AUTH_STATE_FILE}"
+        )
+
+    print(
+        "\nCarHunter - US Marketplace Search"
+    )
+
+    print(
+        "Target location:",
+        MARKETPLACE_LOCATION,
+    )
+
+    print(
+        "Marketplace URL:",
+        MARKETPLACE_URL,
+    )
 
     listings = []
+
     create_tables()
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=HEADLESS)
+        browser = p.chromium.launch(
+            headless=HEADLESS
+        )
+
         context = browser.new_context(
             storage_state=AUTH_STATE_FILE,
-            viewport={"width": 1440, "height": 900},
+            viewport={
+                "width": 1440,
+                "height": 900,
+            },
             locale="en-US",
-            timezone_id="Asia/Beirut",
+            timezone_id="America/Denver",
         )
+
         page = context.new_page()
 
-        page.goto(MARKETPLACE_URL, wait_until="domcontentloaded", timeout=SCRAPE_TIMEOUT)
+        page.goto(
+            MARKETPLACE_URL,
+            wait_until="domcontentloaded",
+            timeout=SCRAPE_TIMEOUT,
+        )
+
         time.sleep(5)
+
+        print_page_status(page)
 
         if not check_login(page):
             browser.close()
-            raise RuntimeError("Facebook session expired or redirected to login.")
+
+            raise RuntimeError(
+                "Facebook session expired or "
+                "redirected to login."
+            )
 
         try_newest_sort(page)
 
-        last_count, unchanged = 0, 0
+        last_count = 0
+        unchanged = 0
+
         for i in range(SCROLL_COUNT):
-            page.mouse.wheel(0, SCROLL_DISTANCE)
+            print(
+                f"Scrolling Marketplace "
+                f"{i + 1}/{SCROLL_COUNT}..."
+            )
+
+            page.mouse.wheel(
+                0,
+                SCROLL_DISTANCE,
+            )
+
             time.sleep(SCROLL_DELAY)
+
             try:
-                count = page.locator('a[href*="/marketplace/item/"]').count()
+                count = page.locator(
+                    'a[href*="/marketplace/item/"]'
+                ).count()
+
             except Exception:
                 count = 0
 
@@ -303,32 +520,73 @@ def scrape_marketplace():
                 unchanged += 1
             else:
                 unchanged = 0
+
             last_count = count
 
             if unchanged >= 3:
+                print(
+                    "No new listings detected. "
+                    "Stopping scroll."
+                )
+
                 break
 
-        links = page.locator('a[href*="/marketplace/item/"]')
+        links = page.locator(
+            'a[href*="/marketplace/item/"]'
+        )
+
         count = links.count()
+
+        print(
+            f"\nFound {count} Marketplace item links."
+        )
+
         seen_ids = set()
 
         for i in range(count):
             try:
                 link = links.nth(i)
-                href = normalize_url(link.get_attribute("href"))
-                item_id = extract_item_id(href)
 
-                if not item_id or item_id in seen_ids:
+                href = normalize_url(
+                    link.get_attribute("href")
+                )
+
+                item_id = extract_item_id(
+                    href
+                )
+
+                if (
+                    not item_id
+                    or item_id in seen_ids
+                ):
                     continue
+
                 seen_ids.add(item_id)
 
-                listing = extract_listing_from_link(link)
+                listing = extract_listing_from_link(
+                    link
+                )
+
                 if listing:
                     listings.append(listing)
+
             except Exception as exc:
-                print(f"Error reading card {i}: {exc}")
+                print(
+                    f"Error reading card {i}: {exc}"
+                )
 
         browser.close()
 
-    saved_count = save_scraped_listings(listings)
+    print(
+        f"\nExtracted {len(listings)} listings."
+    )
+
+    saved_count = save_scraped_listings(
+        listings
+    )
+
+    print(
+        f"Saved {saved_count} listings to database."
+    )
+
     return listings
