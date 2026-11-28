@@ -77,6 +77,7 @@ def prepare_listing(row, run_started_at=None):
         "price": row.get("price"),
         "original_price": row.get("original_price"),
         "location": row.get("location"),
+        "search_location": row.get("search_location"),
         "year": row.get("year"),
         "brand": row.get("brand"),
         "model": row.get("model"),
@@ -141,13 +142,21 @@ def write_report(rows, run_started_at=None, min_price=None, max_price=None,
                  location=None, open_browser=True):
     """Genera el reporte a partir de filas de la base y lo guarda en reports/.
 
+    location puede ser un slug ("elpaso") o una lista de slugs (varias ciudades).
     Devuelve la ruta del archivo.
     """
     listings = [prepare_listing(row, run_started_at) for row in rows]
 
+    if isinstance(location, (list, tuple)):
+        location_label = ", ".join(
+            LOCATION_LABELS.get(slug, slug) for slug in location
+        ) or None
+    else:
+        location_label = LOCATION_LABELS.get(location, location) if location else None
+
     now = datetime.now()
     meta = {
-        "location": LOCATION_LABELS.get(location, location) if location else None,
+        "location": location_label,
         "min_price": min_price,
         "max_price": max_price,
         "generated_at": format_datetime_es(now),
@@ -488,6 +497,7 @@ footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
     if (typeof item.mileage === "number") meta.appendChild(el("span", "pill", item.mileage.toLocaleString("en-US") + " mi"));
     if (item.transmission) meta.appendChild(el("span", "pill", item.transmission));
     if (item.fuel_type) meta.appendChild(el("span", "pill", item.fuel_type));
+    if (item.search_location) meta.appendChild(el("span", "pill", item.search_location));
     if (meta.childNodes.length) body.appendChild(meta);
 
     if (item.location){
@@ -536,7 +546,7 @@ footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
     var f = FILTERS.filter(function(x){ return x[0] === state.filter; })[0];
     var items = L.filter(f[2]).filter(function(i){
       if (!state.q) return true;
-      return norm([i.title, i.brand, i.model, i.location, i.year].join(" ")).indexOf(state.q) >= 0;
+      return norm([i.title, i.brand, i.model, i.location, i.search_location, i.year].join(" ")).indexOf(state.q) >= 0;
     }).sort(SORTS[state.sort]);
 
     var grid = document.getElementById("grid");

@@ -23,18 +23,28 @@ from config import (
 
 
 # ============================================================
-# FACEBOOK MARKETPLACE URL - EL PASO, TEXAS
+# FACEBOOK MARKETPLACE URL
 # ============================================================
 
-MARKETPLACE_URL = (
-    f"{FACEBOOK_BASE_URL}"
-    f"/marketplace/"
-    f"{MARKETPLACE_LOCATION}"
-    f"/search"
-    f"?query=Vehicles"
-    f"&category_id={VEHICLE_CATEGORY_ID}"
-    f"&exact=false"
-)
+class FacebookBlockedError(RuntimeError):
+    """Facebook redirigio a login/checkpoint: la sesion no sirve o hay bloqueo."""
+
+
+def build_marketplace_url(location):
+    """URL de busqueda de vehiculos para un slug de ciudad (ej. "elpaso")."""
+    return (
+        f"{FACEBOOK_BASE_URL}"
+        f"/marketplace/"
+        f"{location}"
+        f"/search"
+        f"?query=Vehicles"
+        f"&category_id={VEHICLE_CATEGORY_ID}"
+        f"&exact=false"
+    )
+
+
+# URL de la ubicacion por defecto (la usa debug_cards.py)
+MARKETPLACE_URL = build_marketplace_url(MARKETPLACE_LOCATION)
 
 
 # ============================================================
@@ -455,12 +465,14 @@ def try_newest_sort(page):
 # MAIN SCRAPER
 # ============================================================
 
-def scrape_marketplace():
-    if not MARKETPLACE_LOCATION:
+def scrape_marketplace(location=MARKETPLACE_LOCATION):
+    if not location:
         raise RuntimeError(
             "MARKETPLACE_LOCATION is missing. "
             "Configure a US Marketplace location in .env."
         )
+
+    marketplace_url = build_marketplace_url(location)
 
     if not os.path.exists(AUTH_STATE_FILE):
         raise RuntimeError(
@@ -473,12 +485,12 @@ def scrape_marketplace():
 
     print(
         "Target location:",
-        MARKETPLACE_LOCATION,
+        location,
     )
 
     print(
         "Marketplace URL:",
-        MARKETPLACE_URL,
+        marketplace_url,
     )
 
     listings = []
@@ -501,7 +513,7 @@ def scrape_marketplace():
         page = context.new_page()
 
         page.goto(
-            MARKETPLACE_URL,
+            marketplace_url,
             wait_until="domcontentloaded",
             timeout=SCRAPE_TIMEOUT,
         )
@@ -511,11 +523,13 @@ def scrape_marketplace():
         print_page_status(page)
 
         if not check_login(page):
+            blocked_url = page.url
             browser.close()
 
-            raise RuntimeError(
-                "Facebook session expired or "
-                "redirected to login."
+            raise FacebookBlockedError(
+                "Facebook redirigio a login/checkpoint "
+                f"al abrir '{location}' ({blocked_url}). "
+                "Renueva la sesion con: python create_session.py"
             )
 
         try_newest_sort(page)
@@ -596,6 +610,7 @@ def scrape_marketplace():
                 )
 
                 if listing:
+                    listing["search_location"] = location
                     listings.append(listing)
 
             except Exception as exc:

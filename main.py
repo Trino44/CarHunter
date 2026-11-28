@@ -9,17 +9,25 @@ Uso:
     python main.py --no-details    -> no abre la pagina de detalle (mas rapido)
     python main.py --details-limit 10  -> maximo de paginas de detalle por busqueda
 
+Ubicacion (elige una; por defecto MARKETPLACE_LOCATION de config/.env):
+    python main.py --city lascruces    -> una ciudad
+    python main.py --state TX          -> todas las ciudades de TX en locations.json
+    python main.py --all               -> todo el catalogo (pide confirmacion)
+    python main.py --state TX --max-cities 3   -> tope de ciudades (default 8)
+
 Flujo:
-    scraping -> raw_listings.json -> normalizar -> filtrar
+    scraping (una o varias ciudades) -> raw_listings.json -> normalizar -> filtrar
     -> pagina de detalle (solo anuncios que aun no la tienen) -> PostgreSQL
     -> reporte HTML en reports/ (se abre en el navegador)
 """
 
 import argparse
 import json
+import random
+import time
 
 from config import MARKETPLACE_LOCATION, MIN_PRICE, MAX_PRICE
-from scraper import scrape_marketplace
+from scraper import scrape_marketplace, FacebookBlockedError
 from normalizer import normalize_listings
 from filters import filter_listings
 from database import (
@@ -34,6 +42,14 @@ from detail_scraper import DEFAULT_LIMIT, enrich_with_details
 from report import write_report, summarize, prepare_listing
 
 RAW_FILE = "raw_listings.json"
+LOCATIONS_FILE = "locations.json"
+
+DEFAULT_MAX_CITIES = 8
+CITY_PAUSE_SECONDS = (20, 45)
+
+# Estimacion de tiempo para --all
+MINUTES_PER_CITY = 1.5
+SECONDS_PER_DETAIL = 10
 
 
 def save_raw_listings(listings):
@@ -55,8 +71,164 @@ def parse_args():
                         help="No abrir la pagina de detalle de los anuncios.")
     parser.add_argument("--details-limit", type=int, default=DEFAULT_LIMIT,
                         help=f"Maximo de paginas de detalle por busqueda (default: {DEFAULT_LIMIT}).")
+
+    where = parser.add_mutually_exclusive_group()
+    where.add_argument("--city", metavar="SLUG",
+                       help=f"Una ciudad (slug de Marketplace). Default: {MARKETPLACE_LOCATION}.")
+    where.add_argument("--state", metavar="XX",
+                       help=f"Todas las ciudades de ese estado en {LOCATIONS_FILE}.")
+    where.add_argument("--all", action="store_true",
+                       help=f"Todo el catalogo de {LOCATIONS_FILE} (pide confirmacion).")
+
+    parser.add_argument("--max-cities", type=int, default=DEFAULT_MAX_CITIES,
+                        help=f"Tope de ciudades por ejecucion (default: {DEFAULT_MAX_CITIES}).")
     return parser.parse_args()
 
+
+# ============================================================
+# UBICACIONES
+# ============================================================
+
+def load_locations():
+    try:
+        with open(LOCATIONS_FILE, "r", encoding="utf-8") as file:
+            return json.load(file)
+    except FileNotFoundError:
+        raise SystemExit(f"No existe {LOCATIONS_FILE}.")
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"{LOCATIONS_FILE} no es JSON valido: {exc}")
+
+
+def unique(items):
+    seen = set()
+    result = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def estimate_minutes(city_count, args):
+    pauses = max(city_count - 1, 0) * sum(CITY_PAUSE_SECONDS) / 2
+    details = 0 if args.no_details else max(args.details_limit, 0) * SECONDS_PER_DETAIL
+    return city_count * MINUTES_PER_CITY + (pauses + details) / 60
+
+
+def confirm(question):
+    try:
+        answer = input(f"{question} (s/n): ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("s", "si", "sí", "y", "yes")
+
+
+def resolve_cities(args):
+    """Devuelve la lista de slugs a buscar segun --city / --state / --all."""
+    if args.max_cities < 1:
+        raise SystemExit("--max-cities debe ser 1 o mayor.")
+
+    if args.city:
+        cities = [args.city.strip().lower()]
+
+    elif args.state:
+        catalog = load_locations()
+        code = args.state.strip().upper()
+        if code not in catalog:
+            raise SystemExit(
+                f"Estado '{code}' no esta en {LOCATIONS_FILE}. "
+                f"Disponibles: {', '.join(sorted(catalog))}"
+            )
+        cities = unique(catalog[code].get("cities", []))
+        print(f"Estado {code} ({catalog[code].get('name', code)}): {len(cities)} ciudades.")
+
+    elif args.all:
+        catalog = load_locations()
+        cities = unique(
+            city
+            for state in catalog.values()
+            for city in state.get("cities", [])
+        )
+
+    else:
+        cities = [MARKETPLACE_LOCATION]
+
+    if not cities:
+        raise SystemExit("No hay ciudades para buscar.")
+
+    total = len(cities)
+
+    if total > args.max_cities:
+        print(
+            f"Tope --max-cities {args.max_cities}: se buscaran {args.max_cities} "
+            f"de {total} ciudades. Omitidas: {', '.join(cities[args.max_cities:])}"
+        )
+        cities = cities[:args.max_cities]
+
+    if args.all:
+        minutes = estimate_minutes(len(cities), args)
+        print(
+            f"\nCatalogo completo: {total} ciudades; esta ejecucion buscara "
+            f"{len(cities)}.\nTiempo estimado: ~{minutes:.0f} min "
+            f"(~{MINUTES_PER_CITY} min por ciudad + pausas entre ciudades"
+            + ("" if args.no_details else " + paginas de detalle")
+            + ")."
+        )
+        if not confirm("Continuar?"):
+            raise SystemExit("Cancelado.")
+
+    return cities
+
+
+def scrape_cities(cities):
+    """Busca cada ciudad. Si Facebook bloquea, detiene las restantes.
+
+    Devuelve (listings_sin_duplicados, resumen_por_ciudad, ciudades_buscadas).
+    """
+    all_listings = []
+    seen_ids = set()
+    per_city = {city: {"raw": 0, "unique": 0, "status": "no buscada"} for city in cities}
+    searched = []
+
+    for index, city in enumerate(cities, start=1):
+        print(f"\n--- Ciudad {index}/{len(cities)}: {city} ---")
+
+        try:
+            city_listings = scrape_marketplace(city)
+        except FacebookBlockedError as exc:
+            per_city[city]["status"] = "bloqueada"
+            print(f"\nAVISO: {exc}")
+            print("Se detienen las ciudades restantes; se continua con lo ya extraido.")
+            break
+        except Exception as exc:
+            per_city[city]["status"] = "error"
+            print(f"\nError en {city}: {exc}. Se continua con la siguiente ciudad.")
+            city_listings = None
+
+        if city_listings is not None:
+            searched.append(city)
+            per_city[city]["status"] = "ok"
+            per_city[city]["raw"] = len(city_listings)
+
+            for listing in city_listings:
+                item_id = listing.get("facebook_item_id")
+                if not item_id or item_id in seen_ids:
+                    continue
+                seen_ids.add(item_id)
+                all_listings.append(listing)
+                per_city[city]["unique"] += 1
+
+        if index < len(cities):
+            pause = random.uniform(*CITY_PAUSE_SECONDS)
+            print(f"Pausa de {pause:.0f} s antes de la siguiente ciudad...")
+            time.sleep(pause)
+
+    return all_listings, per_city, searched
+
+
+# ============================================================
+# MAIN
+# ============================================================
 
 def main():
     args = parse_args()
@@ -69,10 +241,13 @@ def main():
             f"Rango invalido: --min {min_price} es mayor que --max {max_price}."
         )
 
+    cities = resolve_cities(args)
+
     print()
     print("=" * 70)
     print("CARHUNTER")
     print(f"Rango de precio: ${min_price:,} - ${max_price:,}")
+    print(f"Ciudades ({len(cities)}): {', '.join(cities)}")
     print("=" * 70)
 
     print("\nPreparing database...")
@@ -80,8 +255,8 @@ def main():
     run_id, run_started_at = start_run(min_price, max_price)
 
     print("\nStarting Facebook Marketplace scraper...")
-    raw_listings = scrape_marketplace()
-    print("\nRaw listings:", len(raw_listings))
+    raw_listings, per_city, searched = scrape_cities(cities)
+    print("\nRaw listings (sin duplicados):", len(raw_listings))
     save_raw_listings(raw_listings)
 
     print("\nNormalizing listings...")
@@ -123,7 +298,7 @@ def main():
         run_started_at=run_started_at,
         min_price=min_price,
         max_price=max_price,
-        location=MARKETPLACE_LOCATION,
+        location=searched or cities,
         open_browser=not args.no_open,
     )
 
@@ -148,6 +323,10 @@ def main():
     print("New since last search:", summary["new"])
     print("With alerts:", summary["with_alerts"])
     print("Report:", report_path)
+    print()
+    print("Anuncios por ciudad (extraidos / nuevos sin duplicar / estado):")
+    for city, info in per_city.items():
+        print(f"  {city:<16} {info['raw']:>4} / {info['unique']:>4}  {info['status']}")
     print("=" * 70)
 
 

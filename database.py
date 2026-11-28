@@ -74,6 +74,9 @@ CREATE TABLE IF NOT EXISTS listings (
 ALTER TABLE listings ADD COLUMN IF NOT EXISTS original_price INTEGER;
 ALTER TABLE listings ADD COLUMN IF NOT EXISTS image_url TEXT;
 
+-- Ciudad (slug de Marketplace) en la que se encontro el anuncio (v3)
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS search_location TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_listings_price       ON listings (price);
 CREATE INDEX IF NOT EXISTS idx_listings_brand_model ON listings (brand, model);
 CREATE INDEX IF NOT EXISTS idx_listings_last_seen   ON listings (last_seen_at);
@@ -103,14 +106,16 @@ INSERT INTO listings (
     title, price, original_price, location, description,
     year, brand, model, trim_level, mileage, transmission, fuel_type,
     title_status, condition,
-    detail_text, image_url
+    detail_text, image_url,
+    search_location
 )
 VALUES (
     %(facebook_item_id)s, %(url)s,
     %(title)s, %(price)s, %(original_price)s, %(location)s, %(description)s,
     %(year)s, %(brand)s, %(model)s, %(trim_level)s, %(mileage)s, %(transmission)s, %(fuel_type)s,
     %(title_status)s, %(condition)s,
-    %(detail_text)s, %(image_url)s
+    %(detail_text)s, %(image_url)s,
+    %(search_location)s
 )
 ON CONFLICT (facebook_item_id) DO UPDATE SET
     url            = EXCLUDED.url,
@@ -130,6 +135,7 @@ ON CONFLICT (facebook_item_id) DO UPDATE SET
     condition      = COALESCE(EXCLUDED.condition,    listings.condition),
     detail_text    = COALESCE(EXCLUDED.detail_text,  listings.detail_text),
     image_url      = COALESCE(EXCLUDED.image_url,    listings.image_url),
+    search_location = EXCLUDED.search_location,
     last_seen_at   = NOW();
 """
 
@@ -140,6 +146,7 @@ LISTING_COLUMNS = """
     title, price, original_price, location, description,
     year, brand, model, trim_level, mileage, transmission, fuel_type,
     title_status, condition, detail_text, image_url,
+    search_location,
     first_seen_at, last_seen_at
 """
 
@@ -259,6 +266,7 @@ def _build_params(listing):
         "condition": _clean_text(listing.get("condition")),
         "detail_text": _clean_text(listing.get("detail_text")),
         "image_url": _first_image(listing),
+        "search_location": _clean_text(listing.get("search_location")),
     }
 
 
