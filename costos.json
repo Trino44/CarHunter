@@ -7,7 +7,16 @@
   "reacondicionamiento": null,
   "colchon_porcentaje": null,
   "ganancia_minima": 15000,
+  "descuento_negociacion_pct": 7,
   "anios_por_grupo": 3,
   "minimo_anuncios_venta": 3,
-  "minimo_anuncios_compra": 2
+  "minimo_anuncios_compra": 2,
+  "presupuesto_max": null,
+  "factores_confianza": {
+    "n_venta_1": 0.4,
+    "n_venta_2": 0.6,
+    "n_venta_3_a_5": 0.8,
+    "n_venta_6_o_mas": 1.0,
+    "vu_estimado": 0.85
+  }
 }

@@ -46,7 +46,21 @@ DEALER_NOTE = (
     "el tipo de título y que el pedimento salga a tu nombre."
 )
 
+TOP_N = 5
+TOP_NOTE = (
+    "Ranking orientativo con datos de Marketplace. Con pocos días de datos la confianza "
+    "es baja: confirma precios en SLP, estado mecánico y legalidad antes de comprar."
+)
+DEFAULT_CONFIDENCE_FACTORS = {
+    "n_venta_1": 0.4,
+    "n_venta_2": 0.6,
+    "n_venta_3_a_5": 0.8,
+    "n_venta_6_o_mas": 1.0,
+    "vu_estimado": 0.85,
+}
+
 COST_LABELS = {
+    "descuento_negociacion_pct": "Negociación",
     "madrina": "Madrina",
     "tramites_slp": "Trámites SLP",
     "reacondicionamiento": "Reacondicionamiento",
@@ -83,12 +97,19 @@ def _key_text(text):
     return " ".join(str(text or "").split()).casefold()
 
 
+# Alertas que invalidan el precio publicado: el anuncio no entra en medianas,
+# grupos, prospectos ni Top 5.
+EXCLUDING_ALERTS = ("bait", "filler_price")
+
+
 def has_bait_alert(listing):
-    return any(a["code"] == "bait" for a in compute_alerts(listing))
+    """True si tiene alerta de enganche o de precio de relleno."""
+    return any(a["code"] in EXCLUDING_ALERTS for a in compute_alerts(listing))
 
 
 def is_usable(listing):
-    """Sirve para estadisticas: precio, anio, marca y modelo, y sin alerta de enganche."""
+    """Sirve para estadisticas: precio, anio, marca y modelo, y sin alerta de
+    enganche ni de precio de relleno."""
     return (
         isinstance(listing.get("price"), int)
         and listing["price"] > 0
@@ -120,6 +141,17 @@ def group_key(listing, size):
 
 def missing_costs(costs):
     return [name for name in OPTIONAL_COSTS if costs.get(name) is None]
+
+
+def negotiation_pct(costs):
+    return costs.get("descuento_negociacion_pct") or 0
+
+
+def expected_sale_price(sale_median, costs):
+    """Precio esperado de venta = mediana publicada x (1 - descuento de negociacion)."""
+    if sale_median is None:
+        return None
+    return round(sale_median * (1 - negotiation_pct(costs) / 100))
 
 
 def captured_costs(costs, sale_price):
@@ -173,17 +205,18 @@ def build_groups(listings, costs):
     for (brand_key, model_key, start, end), bucket in buckets.items():
         n_sale, n_buy = len(bucket["sale"]), len(bucket["buy"])
         sale_median = median(bucket["sale"])
+        sale_expected = expected_sale_price(sale_median, costs)
         buy_median = median(bucket["buy"])
 
         gross = net = None
         if sale_median is not None and buy_median is not None:
-            gross = sale_median - buy_median - madrina
+            gross = sale_expected - buy_median - madrina
             if not missing:
                 net = round(
                     gross
                     - costs["tramites_slp"]
                     - costs["reacondicionamiento"]
-                    - costs["colchon_porcentaje"] / 100 * sale_median
+                    - costs["colchon_porcentaje"] / 100 * sale_expected
                 )
 
         groups.append({
@@ -195,8 +228,11 @@ def build_groups(listings, costs):
             "n_venta": n_sale,
             "n_compra": n_buy,
             "mediana_venta": sale_median,
+            "precio_esperado_venta": sale_expected,
             "mediana_compra": buy_median,
             "precio_min_compra": min(bucket["buy"]) if bucket["buy"] else None,
+            "precio_min_venta": min(bucket["sale"]) if bucket["sale"] else None,
+            "precio_max_venta": max(bucket["sale"]) if bucket["sale"] else None,
             "confianza": confidence(n_sale, n_buy, costs),
             "ganancia_bruta": gross,
             "ganancia_neta": net,
@@ -238,8 +274,8 @@ def find_prospects(listings, groups, costs):
         group = by_key.get(group_key(listing, size))
         if not group or group["n_venta"] < min_sale:
             continue
-        sale_median = group["mediana_venta"]
-        profit = round(sale_median - listing["price"] - captured_costs(costs, sale_median))
+        sale_price = group["precio_esperado_venta"]
+        profit = round(sale_price - listing["price"] - captured_costs(costs, sale_price))
         if profit < goal:
             continue
         prospects.append({
@@ -294,8 +330,8 @@ def find_dealer_prospects(offers, groups, costs):
 
         if not group or group["n_venta"] < min_sale:
             continue
-        sale_median = group["mediana_venta"]
-        profit = round(sale_median - cost - captured_costs(costs, sale_median))
+        sale_price = group["precio_esperado_venta"]
+        profit = round(sale_price - cost - captured_costs(costs, sale_price))
         if profit < goal:
             continue
         prospects.append({
@@ -344,7 +380,9 @@ def find_dealer_without_reference(offers, groups, costs):
         if n_sale >= min_sale:
             continue
         sale_median = group["mediana_venta"] if group else None
-        landed, cushion_ok = landed_cost_in_sale_city(cost, costs, sale_median)
+        landed, cushion_ok = landed_cost_in_sale_city(
+            cost, costs, expected_sale_price(sale_median, costs)
+        )
         rows.append({
             "offer": offer,
             "group": group,
@@ -365,6 +403,102 @@ def observed_span(listings):
         return None, None, 0
     first, last = min(dates), max(dates)
     return first, last, (last.date() - first.date()).days + 1
+
+
+def confidence_factor(n_sale, costs, vu_estimated=False):
+    """Factor 0-1 segun anuncios de referencia en la ciudad de venta (costos.json)."""
+    factors = dict(DEFAULT_CONFIDENCE_FACTORS, **(costs.get("factores_confianza") or {}))
+    if n_sale <= 0:
+        return 0.0
+    if n_sale == 1:
+        factor = factors["n_venta_1"]
+    elif n_sale == 2:
+        factor = factors["n_venta_2"]
+    elif n_sale <= 5:
+        factor = factors["n_venta_3_a_5"]
+    else:
+        factor = factors["n_venta_6_o_mas"]
+    if vu_estimated:
+        factor *= factors["vu_estimado"]
+    return factor
+
+
+def confidence_text(factor):
+    if factor >= 0.9:
+        return "alta"
+    if factor >= 0.6:
+        return "media"
+    return "baja"
+
+
+def estimated_vu(offers):
+    """Mediana de los VU publicados (todas las ofertas), o None si no hay."""
+    return median([o["vu_nacional_mxn"] for o in offers or []
+                   if isinstance(o.get("vu_nacional_mxn"), int)])
+
+
+def rank_investments(listings, offers, groups, costs):
+    """Candidatos para invertir, de mayor a menor puntaje.
+
+    a) anuncios utilizables de la ciudad de compra (ya filtrados por zona, sin bait);
+    b) ofertas de dealer con costo_nacional_mxn;
+    c) ofertas de dealer con price_mxn sin VU -> VU estimado (mediana de VU publicados).
+    Solo cuentan si el grupo tiene >= 1 anuncio en la ciudad de venta, la ganancia
+    es > 0 y (si hay presupuesto_max) el costo puesto no lo supera.
+    """
+    size = costs.get("anios_por_grupo") or 3
+    budget = costs.get("presupuesto_max")
+    madrina = costs.get("madrina") or 0
+    missing = missing_costs(costs)
+    by_key = {tuple(g["key"]): g for g in groups}
+    vu_guess = estimated_vu(offers)
+
+    raw = []
+    for listing in listings:
+        if listing.get("search_location") == costs["ciudad_compra"] and is_usable(listing):
+            raw.append(("listing", listing, listing["price"], None, False))
+    for offer in offers or []:
+        if not _offer_has_car(offer):
+            continue
+        if offer.get("costo_nacional_mxn") is not None:
+            raw.append(("dealer", offer, offer["price_mxn"], offer["vu_nacional_mxn"], False))
+        elif isinstance(offer.get("price_mxn"), int) and vu_guess is not None:
+            raw.append(("dealer", offer, offer["price_mxn"], vu_guess, True))
+
+    candidates = []
+    for source, item, purchase, vu, vu_estimated in raw:
+        group = by_key.get(group_key(item, size))
+        if not group or group["n_venta"] == 0:
+            continue
+        sale_price = group["precio_esperado_venta"]
+        buy_cost = purchase + (vu or 0)
+        other_costs = captured_costs(costs, sale_price) - madrina
+        landed = round(buy_cost + madrina + other_costs)
+        profit = sale_price - landed
+        if profit <= 0 or (budget is not None and landed > budget):
+            continue
+        factor = confidence_factor(group["n_venta"], costs, vu_estimated)
+        candidates.append({
+            "source": source,
+            "item": item,
+            "group": group,
+            "compra": purchase,
+            "vu": vu,
+            "vu_estimado": vu_estimated,
+            "madrina": madrina,
+            "otros_costos": round(other_costs),
+            "costo_compra": buy_cost,
+            "costo_puesto": landed,
+            "ganancia": profit,
+            "retorno_pct": profit / landed * 100,
+            "confianza": factor,
+            "confianza_texto": confidence_text(factor),
+            "puntaje": profit * factor,
+            "faltan_costos": list(missing),
+        })
+
+    candidates.sort(key=lambda c: (-c["puntaje"], -c["ganancia"], c["costo_puesto"]))
+    return candidates
 
 
 def analyze(rows, costs, allowed_map, dealer_offers=None):
@@ -397,6 +531,7 @@ def analyze(rows, costs, allowed_map, dealer_offers=None):
         "prospects": prospects,
         "dealer_quotes": dealer_quotes,
         "dealer_no_reference": find_dealer_without_reference(dealer_offers, groups, costs),
+        "top": rank_investments(listings, dealer_offers, groups, costs)[:TOP_N],
         "per_city": per_city,
         "first_seen": first,
         "last_seen": last,
@@ -427,6 +562,23 @@ def print_console(result, costs, limit_models=10, limit_prospects=5):
     if result["missing_costs"]:
         print("Costos FALTANTES: " + ", ".join(COST_LABELS[c] for c in result["missing_costs"])
               + " (ganancia neta = no disponible)")
+
+    print(f"\nTOP {TOP_N} PARA INVERTIR:")
+    if not result.get("top"):
+        print("  (sin candidatos con referencia en " + sale + " y ganancia > 0)")
+    for i, c in enumerate(result.get("top") or [], start=1):
+        item, g = c["item"], c["group"]
+        origin = (f"Marketplace · {buy}" if c["source"] == "listing"
+                  else f"Dealer · {item.get('dealer_name')}")
+        vu = ""
+        if c["vu"] is not None:
+            vu = f" + VU{' est.' if c['vu_estimado'] else ''} {money(c['vu'], currency)}"
+        print(f"  #{i} {money(c['ganancia'], currency)} ({c['retorno_pct']:.0f}%) · "
+              f"puntaje {money(c['puntaje'], currency)} · {item.get('title')} · {origin} · "
+              f"compra {money(c['compra'], currency)}{vu} → puesto {money(c['costo_puesto'], currency)} · "
+              f"vende ~{money(g['precio_esperado_venta'], currency)} "
+              f"(mediana {money(g['mediana_venta'], currency)} -{negotiation_pct(costs)}%, {g['n_venta']} anuncios) · "
+              f"confianza {c['confianza_texto']} ({c['confianza']:.2f})")
 
     print(f"\nTop {limit_models} modelos (venta {sale} / compra {buy}):")
     if not result["ranking"]:
@@ -480,9 +632,54 @@ def _group_payload(g):
     return {k: v for k, v in g.items() if k != "key"}
 
 
+def _top_payload(c, costs):
+    currency = costs.get("moneda") or "MXN"
+    item, g = c["item"], c["group"]
+    buy = city_label(costs["ciudad_compra"])
+    breakdown = [["Compra", c["compra"]]]
+    if c["vu"] is not None:
+        breakdown.append(["VU estimado" if c["vu_estimado"] else "VU", c["vu"]])
+    breakdown.append(["Madrina", c["madrina"]])
+    if c["otros_costos"]:
+        breakdown.append(["Costos", c["otros_costos"]])
+
+    warnings = []
+    if c["source"] == "listing":
+        warnings.append(["warning", "Verificar legalidad (nacional vs fronterizo)"])
+    if c["vu_estimado"]:
+        warnings.append(["warning", "VU estimado: pide cotización"])
+    if c["faltan_costos"]:
+        warnings.append(["danger", "Faltan costos: "
+                         + ", ".join(COST_LABELS[k] for k in c["faltan_costos"])])
+    warnings.append(["info", "Velocidad de venta: pendiente"])
+
+    is_listing = c["source"] == "listing"
+    return {
+        "title": item.get("title"),
+        "year": item.get("year"),
+        "origin": f"Marketplace · {buy}" if is_listing else f"Dealer · {item.get('dealer_name') or ''}".strip(),
+        "image": item.get("image_url") if is_listing else None,
+        "url": item.get("url") if is_listing else item.get("dealer_url"),
+        "ganancia": c["ganancia"],
+        "retorno_pct": round(c["retorno_pct"], 1),
+        "mediana_venta": g["mediana_venta"],
+        "precio_esperado": g["precio_esperado_venta"],
+        "n_venta": g["n_venta"],
+        "min_venta": g["precio_min_venta"],
+        "max_venta": g["precio_max_venta"],
+        "breakdown": breakdown,
+        "costo_puesto": c["costo_puesto"],
+        "confianza": round(c["confianza"], 2),
+        "confianza_texto": c["confianza_texto"],
+        "warnings": warnings,
+        "currency": currency,
+    }
+
+
 def build_payload(result, costs, generated_at):
     currency = costs.get("moneda") or "MXN"
-    costs_used = []
+    costs_used = [{"label": COST_LABELS["descuento_negociacion_pct"],
+                   "value": f"{negotiation_pct(costs)}%"}]
     for name in ("madrina",) + OPTIONAL_COSTS:
         value = costs.get(name)
         if value is not None:
@@ -526,6 +723,7 @@ def build_payload(result, costs, generated_at):
             "l2": [x for x in parts if x],
             "n_venta": g["n_venta"],
             "mediana_venta": g["mediana_venta"],
+            "precio_esperado": g["precio_esperado_venta"],
             "confianza": g["confianza"],
             "ganancia": p["ganancia_estimada"],
             "completa": p["costos_completos"],
@@ -567,12 +765,16 @@ def build_payload(result, costs, generated_at):
             "goal": costs.get("ganancia_minima"),
             "min_sale": costs.get("minimo_anuncios_venta"),
             "dealer_note": DEALER_NOTE,
+            "top_note": TOP_NOTE,
+            "negotiation_pct": negotiation_pct(costs),
+            "top_n": TOP_N,
             "generated_at": generated_at,
         },
         "ranking": [_group_payload(g) for g in result["ranking"]],
         "only_sale": [_group_payload(g) for g in result["only_sale"]],
         "prospects": prospects,
         "dealer_quotes": quotes,
+        "top": [_top_payload(c, costs) for c in result.get("top") or []],
         "dealer_no_reference": [
             {
                 "title": r["offer"].get("title"),
@@ -689,6 +891,14 @@ td.pending{color:var(--faint);font-style:italic}
 .act{display:flex;align-items:center;gap:14px}
 .ref{font-size:13px;color:var(--muted)}
 .ref b{color:var(--text);font-weight:650}
+.top .pos{font-size:26px;font-weight:800;letter-spacing:-.03em;color:var(--accent);margin-right:4px}
+.l4{font-size:12.5px;color:var(--muted)}
+.l4 b{color:var(--text);font-weight:650}
+.confrow{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--muted)}
+.bar{width:120px;height:6px;border-radius:999px;background:rgba(255,255,255,.10);overflow:hidden}
+.bar i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,#8fd0ff,#6ff2b4)}
+.top .profit .r{font-size:13px;font-weight:700;color:var(--text)}
+#top + .note{margin-top:12px}
 .tag{font-size:11px;font-weight:800;letter-spacing:.04em;padding:3px 9px;border-radius:999px;margin-right:6px;
   color:#1a1030;background:linear-gradient(145deg,#ffe9a8,#ffd36b)}
 .pnote{font-size:12.5px;color:var(--muted);white-space:nowrap}
@@ -696,6 +906,9 @@ td.pending{color:var(--faint);font-style:italic}
 @media (max-width:640px){
   .act{justify-content:space-between}
   .profit{align-items:flex-start}
+  .top .apill{white-space:normal}
+  .top .act{flex-wrap:wrap}
+  .top .act a.btn{width:auto;flex:1 1 auto}
 }
 </style>
 </head>
@@ -711,6 +924,12 @@ td.pending{color:var(--faint);font-style:italic}
     </div>
     <div class="stats" id="stats"></div>
   </header>
+
+  <section>
+    <h2 id="top-title">Top para invertir</h2>
+    <div class="list" id="top"></div>
+    <p class="note glass" id="top-note"></p>
+  </section>
 
   <section>
     <h2>Ranking de modelos</h2>
@@ -780,6 +999,92 @@ td.pending{color:var(--faint);font-style:italic}
     box.appendChild(el("div", "v", s[1]));
     box.appendChild(el("div", "l", s[2]));
     byId("stats").appendChild(box);
+  });
+
+  // ---------- Top para invertir ----------
+  function placeholderTop(){ var ph = el("div", "ph"); ph.innerHTML = CAR_SVG; return ph; }
+  byId("top-title").textContent = "Top " + (M.top_n || 5) + " para invertir";
+  byId("top-note").textContent = M.top_note || "";
+  var topBox = byId("top");
+  if (!(P.top || []).length){
+    topBox.appendChild(el("div", "empty glass",
+      "Sin candidatos: ningún carro comprable tiene referencia en " + M.sale_city + " con ganancia positiva."));
+  }
+  (P.top || []).forEach(function(c, idx){
+    var r = el("article", "row glass top");
+    var thumb = el("div", "thumb");
+    if (typeof c.image === "string" && c.image.indexOf("https://") === 0){
+      var img = document.createElement("img");
+      img.loading = "lazy"; img.referrerPolicy = "no-referrer";
+      img.alt = c.title || "Vehículo"; img.src = c.image;
+      img.addEventListener("error", function(){ img.replaceWith(placeholderTop()); });
+      thumb.appendChild(img);
+    } else thumb.appendChild(placeholderTop());
+    r.appendChild(thumb);
+
+    var data = el("div", "data");
+    var l1 = el("div", "l1");
+    l1.appendChild(el("div", "pos", "#" + (idx + 1)));
+    var t = el("div", "title", (c.title || "Sin título") + (c.year && String(c.title || "").indexOf(String(c.year)) < 0 ? " · " + c.year : ""));
+    t.title = c.title || "";
+    l1.appendChild(t);
+    data.appendChild(l1);
+
+    var l2 = el("div", "l2");
+    if (String(c.origin).indexOf("Dealer") === 0) l2.appendChild(el("span", "tag", "DEALER"));
+    l2.appendChild(document.createTextNode(c.origin));
+    data.appendChild(l2);
+
+    var sells = el("div", "l4");
+    sells.appendChild(document.createTextNode("Se vende en " + M.sale_short + ": mediana publicada " + money(c.mediana_venta) + " → precio esperado ~"));
+    sells.appendChild(el("b", "", money(c.precio_esperado)));
+    var range = (typeof c.min_venta === "number" && typeof c.max_venta === "number")
+      ? ", rango " + money(c.min_venta) + "–" + money(c.max_venta) : "";
+    sells.appendChild(document.createTextNode(" con " + M.negotiation_pct + "% de negociación (" + c.n_venta +
+      (c.n_venta === 1 ? " anuncio" : " anuncios") + range + ")"));
+    data.appendChild(sells);
+
+    var bd = el("div", "l4");
+    (c.breakdown || []).forEach(function(b, i){
+      if (i) bd.appendChild(document.createTextNode(" + "));
+      bd.appendChild(document.createTextNode(b[0] + " " + money(b[1])));
+    });
+    bd.appendChild(document.createTextNode(" = "));
+    bd.appendChild(el("b", "", money(c.costo_puesto) + " puesto"));
+    data.appendChild(bd);
+
+    var cr = el("div", "confrow");
+    cr.appendChild(document.createTextNode("Confianza " + c.confianza_texto));
+    var bar = el("div", "bar"), fill = el("i");
+    fill.style.width = Math.max(0, Math.min(100, Math.round((c.confianza || 0) * 100))) + "%";
+    bar.appendChild(fill);
+    cr.appendChild(bar);
+    cr.appendChild(document.createTextNode(Math.round((c.confianza || 0) * 100) + "%"));
+    data.appendChild(cr);
+
+    var l3 = el("div", "l3");
+    (c.warnings || []).forEach(function(w){
+      var pill = el("span", "apill " + w[0]);
+      pill.appendChild(el("i", "dot"));
+      pill.appendChild(el("span", "", w[1]));
+      l3.appendChild(pill);
+    });
+    data.appendChild(l3);
+    r.appendChild(data);
+
+    var act = el("div", "act");
+    var prof = el("div", "profit");
+    prof.appendChild(el("div", "v", money(c.ganancia)));
+    prof.appendChild(el("div", "r", "retorno " + c.retorno_pct + "%"));
+    prof.appendChild(el("div", "k", "ganancia estimada"));
+    act.appendChild(prof);
+    if (typeof c.url === "string" && c.url.indexOf("https://www.facebook.com/") === 0){
+      var a = el("a", "btn", "Ver ↗");
+      a.href = c.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+      act.appendChild(a);
+    }
+    r.appendChild(act);
+    topBox.appendChild(r);
   });
 
   // ---------- Tablas ordenables ----------
@@ -859,11 +1164,12 @@ td.pending{color:var(--faint);font-style:italic}
   ], P.ranking || [], hasNet ? "ganancia_neta" : "ganancia_bruta", true,
      function(r){ return r.confianza === "baja" ? "low" : ""; });
   byId("rank-hint").textContent = "Grupos con anuncios en ambas ciudades (marca, modelo y rango de años). " +
-    "Bruta = mediana " + M.sale_city + " − mediana " + M.buy_city + " − madrina. Clic en una columna para ordenar. Confianza baja en gris.";
+    "Bruta = mediana " + M.sale_city + " × (1 − " + M.negotiation_pct + "% de negociación) − mediana " + M.buy_city +
+    " − madrina. Las medianas de la tabla son las publicadas. Clic en una columna para ordenar. Confianza baja en gris.";
 
   // ---------- Prospectos ----------
   byId("pros-title").textContent = "Prospectos en " + M.buy_city;
-  byId("pros-hint").textContent = "Ganancia estimada = mediana " + M.sale_city + " del grupo − precio − costos" +
+  byId("pros-hint").textContent = "Ganancia estimada = precio esperado en " + M.sale_city + " (mediana − " + M.negotiation_pct + "%) − precio − costos" +
     (M.costs_missing && M.costs_missing.length ? " capturados (faltan: " + M.costs_missing.join(", ") + ")" : "") +
     ". Mínimo " + money(M.goal) + "; grupos con al menos " + M.min_sale + " anuncios en " + M.sale_city + "." +
     " Dealers: el precio mostrado es el costo nacionalizado (precio MXN + VU). " + M.dealer_note;
@@ -938,9 +1244,9 @@ td.pending{color:var(--faint);font-style:italic}
     l2.appendChild(document.createTextNode((p.l2 || []).join(" · ")));
     data.appendChild(l2);
     var ref = el("div", "ref");
-    ref.appendChild(document.createTextNode("Mediana " + M.sale_city + ": "));
-    ref.appendChild(el("b", "", money(p.mediana_venta)));
-    ref.appendChild(document.createTextNode(" (" + p.n_venta + " anuncios) · confianza "));
+    ref.appendChild(document.createTextNode("Mediana publicada " + M.sale_city + " " + money(p.mediana_venta) + " → precio esperado ~"));
+    ref.appendChild(el("b", "", money(p.precio_esperado)));
+    ref.appendChild(document.createTextNode(" con " + M.negotiation_pct + "% de negociación (" + p.n_venta + " anuncios) · confianza "));
     ref.appendChild(el("span", "conf " + p.confianza, p.confianza));
     data.appendChild(ref);
     r.appendChild(data);

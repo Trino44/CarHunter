@@ -189,6 +189,30 @@ def format_money(amount, currency):
     return f"${amount:,} {currency}"
 
 
+FILLER_PRICE_MAX = 1000          # <= este precio no es un precio real
+FILLER_SEQUENCE_MIN_DIGITS = 4   # 1234, 12345, 123456, 987654...
+
+
+def is_filler_price(price):
+    """True si el precio parece de relleno: repdigito (77777, 111111),
+    secuencia de cifras consecutivas (12345, 123456, 987654) o <= FILLER_PRICE_MAX."""
+    if not isinstance(price, int):
+        return False
+    if price <= FILLER_PRICE_MAX:
+        return True
+
+    digits = str(price)
+    if len(set(digits)) == 1:
+        return True
+
+    if len(digits) >= FILLER_SEQUENCE_MIN_DIGITS:
+        steps = {int(b) - int(a) for a, b in zip(digits, digits[1:])}
+        if steps in ({1}, {-1}):
+            return True
+
+    return False
+
+
 def _alert(code, level, label, detail):
     return {
         "code": code,
@@ -272,7 +296,12 @@ def compute_alerts(listing, current_year=None):
     financing_keyword = find_keyword(search_text, FINANCING_KEYWORDS)
     age = (current_year - year) if isinstance(year, int) else None
     floor = price_floor_for_age(age, floors)
-    price_too_low = isinstance(price, int) and floor is not None and price < floor
+    filler_price = is_filler_price(price)
+    # Un precio de relleno no dice nada del precio real: no se evalua como "muy bajo"
+    price_too_low = (
+        isinstance(price, int) and not filler_price
+        and floor is not None and price < floor
+    )
 
     if bait_keyword:
         alerts.append(_alert(
@@ -295,6 +324,15 @@ def compute_alerts(listing, current_year=None):
             "info",
             "Ofrece financiamiento",
             "Probablemente es un dealer. Confirma que el precio publicado es el precio de contado.",
+        ))
+
+    # --- Precio de relleno (warning) ---
+    if filler_price:
+        alerts.append(_alert(
+            "filler_price",
+            "warning",
+            "Precio de relleno",
+            f"{format_money(price, currency)} no parece un precio real. Pregunta el precio al vendedor.",
         ))
 
     # --- Rebajado (good) ---
