@@ -4,5 +4,9 @@
   "AZ": {"name": "Arizona", "cities": ["phoenix", "tucson"]},
   "CA": {"name": "California", "cities": ["la", "sandiego", "fresno", "sanjose"]},
   "MX": {"name": "Mexico", "currency": "MXN", "min_price": 80000, "max_price": 230000,
-         "cities": ["sanluispotosi", "ciudadjuarez"]}
+         "cities": ["sanluispotosi", "ciudadjuarez"],
+         "allowed_locations": {
+           "sanluispotosi": ["SLP"],
+           "ciudadjuarez": ["Chih"]
+         }}
 }
