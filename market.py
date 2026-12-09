@@ -3,6 +3,7 @@ market.py - Reporte de MERCADO: compara precios entre la ciudad de venta
 (SLP) y la ciudad de compra (Juarez) y lista prospectos de compra.
 
 Solo LEE la base de datos (no hace scraping). Costos y metas en costos.json.
+Incluye las ofertas de dealers (tabla dealer_offers, ver dealers.py).
 
 Uso:
     python market.py            -> genera reports/mercado_*.html y lo abre
@@ -38,6 +39,12 @@ CITY_SHORT = {
     "sanluispotosi": "SLP",
     "ciudadjuarez": "Juárez",
 }
+
+DEALER_TAG = "Dealer · nacionalizado VU"
+DEALER_NOTE = (
+    "Confirma con el dealer si el VU incluye cruce y entrega en Juárez, "
+    "el tipo de título y que el pedimento salga a tu nombre."
+)
 
 COST_LABELS = {
     "madrina": "Madrina",
@@ -236,6 +243,7 @@ def find_prospects(listings, groups, costs):
         if profit < goal:
             continue
         prospects.append({
+            "source": "listing",
             "listing": listing,
             "group": group,
             "ganancia_estimada": profit,
@@ -244,6 +252,110 @@ def find_prospects(listings, groups, costs):
 
     prospects.sort(key=lambda p: -p["ganancia_estimada"])
     return prospects
+
+
+def _offer_has_car(offer):
+    return (
+        isinstance(offer.get("year"), int)
+        and bool(_key_text(offer.get("brand")))
+        and bool(_key_text(offer.get("model")))
+    )
+
+
+def find_dealer_prospects(offers, groups, costs):
+    """Ofertas de dealers. Devuelve (prospectos, pedir_cotizacion).
+
+    - Con costo_nacional_mxn (precio MXN + VU): ganancia = mediana de venta del
+      grupo - costo_nacional - costos capturados (madrina incluida). Se lista si el
+      grupo tiene >= minimo_anuncios_venta y la ganancia >= ganancia_minima.
+    - Sin VU pero con algun precio: va a "pedir cotizacion VU" (sin ganancia).
+    - Sin ningun precio (p. ej. truncadas): no se listan.
+    """
+    size = costs.get("anios_por_grupo") or 3
+    min_sale = costs.get("minimo_anuncios_venta", 3)
+    goal = costs.get("ganancia_minima") or 0
+    complete = not missing_costs(costs)
+    by_key = {tuple(g["key"]): g for g in groups}
+
+    prospects, quotes = [], []
+    for offer in offers or []:
+        cost = offer.get("costo_nacional_mxn")
+        has_price = any(
+            offer.get(k) is not None for k in ("price_usd", "price_mxn", "costo_nacional_mxn")
+        )
+        if not has_price:
+            continue
+
+        group = by_key.get(group_key(offer, size)) if _offer_has_car(offer) else None
+
+        if cost is None:
+            quotes.append({"offer": offer, "group": group})
+            continue
+
+        if not group or group["n_venta"] < min_sale:
+            continue
+        sale_median = group["mediana_venta"]
+        profit = round(sale_median - cost - captured_costs(costs, sale_median))
+        if profit < goal:
+            continue
+        prospects.append({
+            "source": "dealer",
+            "offer": offer,
+            "group": group,
+            "ganancia_estimada": profit,
+            "costos_completos": complete,
+        })
+
+    prospects.sort(key=lambda p: -p["ganancia_estimada"])
+    quotes.sort(key=lambda q: (q["group"] is None, q["offer"].get("price_mxn") or 0))
+    return prospects, quotes
+
+
+def landed_cost_in_sale_city(cost, costs, sale_median=None):
+    """Costo puesto en la ciudad de venta = costo nacional + costos capturados.
+
+    El colchon (%) se calcula sobre la mediana de venta; sin mediana no se suma.
+    Devuelve (costo_puesto, colchon_incluido).
+    """
+    total = cost + (costs.get("madrina") or 0)
+    total += costs.get("tramites_slp") or 0
+    total += costs.get("reacondicionamiento") or 0
+    cushion = costs.get("colchon_porcentaje")
+    if cushion is not None and sale_median is not None:
+        total += cushion / 100 * sale_median
+        return round(total), True
+    return round(total), cushion is None
+
+
+def find_dealer_without_reference(offers, groups, costs):
+    """Ofertas con costo_nacional_mxn cuyo grupo NO llega a minimo_anuncios_venta
+    en la ciudad de venta. Ordenadas por costo puesto en esa ciudad (ascendente)."""
+    size = costs.get("anios_por_grupo") or 3
+    min_sale = costs.get("minimo_anuncios_venta", 3)
+    by_key = {tuple(g["key"]): g for g in groups}
+
+    rows = []
+    for offer in offers or []:
+        cost = offer.get("costo_nacional_mxn")
+        if cost is None:
+            continue
+        group = by_key.get(group_key(offer, size)) if _offer_has_car(offer) else None
+        n_sale = group["n_venta"] if group else 0
+        if n_sale >= min_sale:
+            continue
+        sale_median = group["mediana_venta"] if group else None
+        landed, cushion_ok = landed_cost_in_sale_city(cost, costs, sale_median)
+        rows.append({
+            "offer": offer,
+            "group": group,
+            "n_venta": n_sale,
+            "mediana_venta": sale_median,
+            "costo_puesto": landed,
+            "colchon_incluido": cushion_ok,
+        })
+
+    rows.sort(key=lambda r: r["costo_puesto"])
+    return rows
 
 
 def observed_span(listings):
@@ -255,8 +367,11 @@ def observed_span(listings):
     return first, last, (last.date() - first.date()).days + 1
 
 
-def analyze(rows, costs, allowed_map):
-    """Analisis completo. Devuelve un dict con todo lo que usan la consola y el HTML."""
+def analyze(rows, costs, allowed_map, dealer_offers=None):
+    """Analisis completo. Devuelve un dict con todo lo que usan la consola y el HTML.
+
+    dealer_offers: filas de dealer_offers (opcional); se suman a los prospectos.
+    """
     listings, discarded = select_market_listings(rows, costs, allowed_map)
     groups = build_groups(listings, costs)
     first, last, days = observed_span(listings)
@@ -270,12 +385,18 @@ def analyze(rows, costs, allowed_map):
             "zone_discarded": len(discarded.get(city, [])),
         }
 
+    dealer_prospects, dealer_quotes = find_dealer_prospects(dealer_offers, groups, costs)
+    prospects = find_prospects(listings, groups, costs) + dealer_prospects
+    prospects.sort(key=lambda p: -p["ganancia_estimada"])
+
     return {
         "listings": listings,
         "groups": groups,
         "ranking": rank_groups(groups),
         "only_sale": only_in_sale_city(groups),
-        "prospects": find_prospects(listings, groups, costs),
+        "prospects": prospects,
+        "dealer_quotes": dealer_quotes,
+        "dealer_no_reference": find_dealer_without_reference(dealer_offers, groups, costs),
         "per_city": per_city,
         "first_seen": first,
         "last_seen": last,
@@ -322,10 +443,37 @@ def print_console(result, costs, limit_models=10, limit_prospects=5):
     if not result["prospects"]:
         print("  (ninguno)")
     for i, p in enumerate(result["prospects"][:limit_prospects], start=1):
-        l = p["listing"]
         note = "" if p["costos_completos"] else " (solo costos capturados)"
-        print(f"  {i}. {money(p['ganancia_estimada'], currency)}{note} · "
-              f"{l.get('title')} · {money(l['price'], currency)} · {l.get('location')} · {l.get('url')}")
+        if p["source"] == "dealer":
+            o = p["offer"]
+            print(f"  {i}. {money(p['ganancia_estimada'], currency)}{note} · {DEALER_TAG} · "
+                  f"{o.get('title')} #{o.get('stock_number')} · costo {money(o['costo_nacional_mxn'], currency)} · "
+                  f"{o.get('dealer_name')}")
+        else:
+            l = p["listing"]
+            print(f"  {i}. {money(p['ganancia_estimada'], currency)}{note} · "
+                  f"{l.get('title')} · {money(l['price'], currency)} · {l.get('location')} · {l.get('url')}")
+
+    quotes = result.get("dealer_quotes") or []
+    print(f"\nOfertas de dealers para pedir cotización VU: {len(quotes)}")
+    for q in quotes[:limit_prospects]:
+        o = q["offer"]
+        ref = f" · mediana {sale} {money(q['group']['mediana_venta'], currency)}" if q["group"] else ""
+        print(f"  - {o.get('title')} #{o.get('stock_number')} · "
+              f"{money(o.get('price_usd'), 'USD')} / {money(o.get('price_mxn'), currency)}{ref} · "
+              f"{o.get('dealer_name')}")
+
+    weak = result.get("dealer_no_reference") or []
+    print(f"\nOfertas de dealer sin referencia en {sale}: {len(weak)}")
+    for r in weak:
+        o = r["offer"]
+        ref = (f"mediana {money(r['mediana_venta'], currency)} (referencia débil)"
+               if r["mediana_venta"] is not None else "sin mediana")
+        print(f"  - {o.get('title')} ({o.get('year') or '—'}) · "
+              f"costo nacional {money(o['costo_nacional_mxn'], currency)} "
+              f"({money(o.get('price_mxn'), currency)} + VU {money(o.get('vu_nacional_mxn'), currency)}) · "
+              f"puesto en {sale} {money(r['costo_puesto'], currency)} · "
+              f"{r['n_venta']} anuncios en {sale}, {ref}")
 
 
 def _group_payload(g):
@@ -341,23 +489,63 @@ def build_payload(result, costs, generated_at):
             text = f"{value}%" if name == "colchon_porcentaje" else money(value, currency)
             costs_used.append({"label": COST_LABELS[name], "value": text})
 
+    def group_label(g):
+        return f"{g['brand']} {g['model']} {g['years']}"
+
     prospects = []
     for p in result["prospects"]:
-        l, g = p["listing"], p["group"]
-        prospects.append({
-            "title": l.get("title"),
-            "price": l.get("price"),
-            "location": l.get("location"),
-            "url": l.get("url"),
-            "image": l.get("image_url"),
-            "year": l.get("year"),
-            "mileage": l.get("mileage"),
-            "group": f"{g['brand']} {g['model']} {g['years']}",
+        g = p["group"]
+        if p["source"] == "dealer":
+            o = p["offer"]
+            parts = [DEALER_TAG, o.get("dealer_name"), o.get("location"),
+                     f"#{o.get('stock_number')}" if o.get("stock_number") else None,
+                     "Grupo: " + group_label(g)]
+            item = {
+                "title": o.get("title"),
+                "price": o.get("costo_nacional_mxn"),
+                "price_note": (f"{money(o.get('price_mxn'), currency)} + VU "
+                               f"{money(o.get('vu_nacional_mxn'), currency)}"),
+                "url": o.get("dealer_url"),
+                "image": None,
+            }
+        else:
+            l = p["listing"]
+            mileage = l.get("mileage")
+            parts = [l.get("location"),
+                     f"{mileage:,} mi" if isinstance(mileage, int) else None,
+                     "Grupo: " + group_label(g)]
+            item = {
+                "title": l.get("title"),
+                "price": l.get("price"),
+                "price_note": None,
+                "url": l.get("url"),
+                "image": l.get("image_url"),
+            }
+        item.update({
+            "source": p["source"],
+            "l2": [x for x in parts if x],
             "n_venta": g["n_venta"],
             "mediana_venta": g["mediana_venta"],
             "confianza": g["confianza"],
             "ganancia": p["ganancia_estimada"],
             "completa": p["costos_completos"],
+        })
+        prospects.append(item)
+
+    quotes = []
+    for q in result.get("dealer_quotes") or []:
+        o, g = q["offer"], q["group"]
+        parts = [o.get("dealer_name"), o.get("location"),
+                 f"#{o.get('stock_number')}" if o.get("stock_number") else None,
+                 "Grupo: " + group_label(g) if g else "Sin datos de venta en " + city_label(costs["ciudad_venta"])]
+        quotes.append({
+            "title": o.get("title"),
+            "price_usd": o.get("price_usd"),
+            "price_mxn": o.get("price_mxn"),
+            "url": o.get("dealer_url"),
+            "l2": [x for x in parts if x],
+            "mediana_venta": g["mediana_venta"] if g else None,
+            "n_venta": g["n_venta"] if g else 0,
         })
 
     return {
@@ -378,11 +566,28 @@ def build_payload(result, costs, generated_at):
             "costs_missing": [COST_LABELS[c] for c in result["missing_costs"]],
             "goal": costs.get("ganancia_minima"),
             "min_sale": costs.get("minimo_anuncios_venta"),
+            "dealer_note": DEALER_NOTE,
             "generated_at": generated_at,
         },
         "ranking": [_group_payload(g) for g in result["ranking"]],
         "only_sale": [_group_payload(g) for g in result["only_sale"]],
         "prospects": prospects,
+        "dealer_quotes": quotes,
+        "dealer_no_reference": [
+            {
+                "title": r["offer"].get("title"),
+                "year": r["offer"].get("year"),
+                "costo_nacional": r["offer"].get("costo_nacional_mxn"),
+                "price_mxn": r["offer"].get("price_mxn"),
+                "vu": r["offer"].get("vu_nacional_mxn"),
+                "costo_puesto": r["costo_puesto"],
+                "colchon_incluido": r["colchon_incluido"],
+                "n_venta": r["n_venta"],
+                "mediana_venta": r["mediana_venta"],
+                "url": r["offer"].get("dealer_url"),
+            }
+            for r in result.get("dealer_no_reference") or []
+        ],
     }
 
 
@@ -424,10 +629,16 @@ def main():
     costs = load_json(COSTS_FILE)
     allowed_map = allowed_locations_map(load_json(LOCATIONS_FILE))
 
-    from database import fetch_all_listings
+    from database import fetch_all_listings, fetch_dealer_offers
     rows = fetch_all_listings()
+    try:
+        dealer_offers = fetch_dealer_offers()
+    except Exception as exc:
+        # La tabla aun no existe si nunca se ha ejecutado dealers.py
+        print(f"(Sin ofertas de dealers: {type(exc).__name__})")
+        dealer_offers = []
 
-    result = analyze(rows, costs, allowed_map)
+    result = analyze(rows, costs, allowed_map, dealer_offers)
     print_console(result, costs)
 
     path = write_market_report(result, costs, open_browser=not args.no_open)
@@ -478,6 +689,10 @@ td.pending{color:var(--faint);font-style:italic}
 .act{display:flex;align-items:center;gap:14px}
 .ref{font-size:13px;color:var(--muted)}
 .ref b{color:var(--text);font-weight:650}
+.tag{font-size:11px;font-weight:800;letter-spacing:.04em;padding:3px 9px;border-radius:999px;margin-right:6px;
+  color:#1a1030;background:linear-gradient(145deg,#ffe9a8,#ffd36b)}
+.pnote{font-size:12.5px;color:var(--muted);white-space:nowrap}
+.note{--radius:16px;padding:12px 16px;margin:0 0 14px;font-size:13px;color:var(--warning)}
 @media (max-width:640px){
   .act{justify-content:space-between}
   .profit{align-items:flex-start}
@@ -507,6 +722,19 @@ td.pending{color:var(--faint);font-style:italic}
     <h2 id="pros-title">Prospectos</h2>
     <p class="hint" id="pros-hint"></p>
     <div class="list" id="pros"></div>
+  </section>
+
+  <section>
+    <h2>Pedir cotización VU</h2>
+    <p class="hint" id="quotes-hint"></p>
+    <p class="note glass" id="quotes-note"></p>
+    <div class="list" id="quotes"></div>
+  </section>
+
+  <section>
+    <h2 id="weak-title">Ofertas de dealer sin referencia</h2>
+    <p class="hint" id="weak-hint"></p>
+    <div class="glass tablewrap"><table id="weak"></table></div>
   </section>
 
   <section>
@@ -637,7 +865,49 @@ td.pending{color:var(--faint);font-style:italic}
   byId("pros-title").textContent = "Prospectos en " + M.buy_city;
   byId("pros-hint").textContent = "Ganancia estimada = mediana " + M.sale_city + " del grupo − precio − costos" +
     (M.costs_missing && M.costs_missing.length ? " capturados (faltan: " + M.costs_missing.join(", ") + ")" : "") +
-    ". Mínimo " + money(M.goal) + "; grupos con al menos " + M.min_sale + " anuncios en " + M.sale_city + ".";
+    ". Mínimo " + money(M.goal) + "; grupos con al menos " + M.min_sale + " anuncios en " + M.sale_city + "." +
+    " Dealers: el precio mostrado es el costo nacionalizado (precio MXN + VU). " + M.dealer_note;
+
+  // ---------- Pedir cotizacion VU (dealers sin VU) ----------
+  byId("quotes-hint").textContent = "Ofertas de dealers con precio pero sin VU publicado: no se calcula ganancia.";
+  byId("quotes-note").textContent = M.dealer_note;
+  var quotesBox = byId("quotes");
+  if (!(P.dealer_quotes || []).length){
+    quotesBox.appendChild(el("div", "empty glass", "No hay ofertas de dealers sin VU."));
+  }
+  (P.dealer_quotes || []).forEach(function(q){
+    var r = el("article", "row glass");
+    var thumb = el("div", "thumb"); thumb.appendChild(placeholder()); r.appendChild(thumb);
+    var data = el("div", "data");
+    var l1 = el("div", "l1");
+    var prices = [];
+    if (typeof q.price_usd === "number") prices.push("$" + q.price_usd.toLocaleString("en-US") + " USD");
+    if (typeof q.price_mxn === "number") prices.push(money(q.price_mxn));
+    l1.appendChild(el("div", "price", prices.join(" / ") || "—"));
+    var t = el("div", "title", q.title || "Sin título"); t.title = q.title || "";
+    l1.appendChild(t);
+    data.appendChild(l1);
+    var l2 = el("div", "l2");
+    l2.appendChild(el("span", "tag", "DEALER"));
+    l2.appendChild(document.createTextNode((q.l2 || []).join(" · ")));
+    data.appendChild(l2);
+    if (typeof q.mediana_venta === "number"){
+      var ref = el("div", "ref");
+      ref.appendChild(document.createTextNode("Mediana " + M.sale_city + ": "));
+      ref.appendChild(el("b", "", money(q.mediana_venta)));
+      ref.appendChild(document.createTextNode(" (" + q.n_venta + " anuncios)"));
+      data.appendChild(ref);
+    }
+    r.appendChild(data);
+    var act = el("div", "act");
+    if (typeof q.url === "string" && q.url.indexOf("https://www.facebook.com/") === 0){
+      var a = el("a", "btn", "Ver ↗");
+      a.href = q.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+      act.appendChild(a);
+    }
+    r.appendChild(act);
+    quotesBox.appendChild(r);
+  });
 
   function placeholder(){ var ph = el("div", "ph"); ph.innerHTML = CAR_SVG; return ph; }
   var pros = byId("pros");
@@ -662,11 +932,11 @@ td.pending{color:var(--faint);font-style:italic}
     var t = el("div", "title", p.title || "Sin título"); t.title = p.title || "";
     l1.appendChild(t);
     data.appendChild(l1);
-    var parts = [];
-    if (p.location) parts.push(p.location);
-    if (typeof p.mileage === "number") parts.push(p.mileage.toLocaleString("en-US") + " mi");
-    parts.push("Grupo: " + p.group);
-    data.appendChild(el("div", "l2", parts.join(" · ")));
+    if (p.price_note) l1.insertBefore(el("div", "pnote", "(" + p.price_note + ")"), t);
+    var l2 = el("div", "l2");
+    if (p.source === "dealer") l2.appendChild(el("span", "tag", "DEALER"));
+    l2.appendChild(document.createTextNode((p.l2 || []).join(" · ")));
+    data.appendChild(l2);
     var ref = el("div", "ref");
     ref.appendChild(document.createTextNode("Mediana " + M.sale_city + ": "));
     ref.appendChild(el("b", "", money(p.mediana_venta)));
@@ -688,6 +958,30 @@ td.pending{color:var(--faint);font-style:italic}
     r.appendChild(act);
     pros.appendChild(r);
   });
+
+  // ---------- Dealers sin referencia en la ciudad de venta ----------
+  byId("weak-title").textContent = "Ofertas de dealer sin referencia en " + M.sale_short;
+  byId("weak-hint").textContent = "Ofertas con VU cuyo grupo tiene menos de " + M.min_sale + " anuncios en " +
+    M.sale_city + ": no se calcula ganancia. Costo puesto en " + M.sale_short +
+    " = costo nacionalizado + costos capturados. Ordenadas por costo puesto.";
+  function weakLink(r){
+    if (typeof r.url !== "string" || r.url.indexOf("https://www.facebook.com/") !== 0) return "—";
+    var a = el("a", "btn", "Ver ↗");
+    a.href = r.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+    return a;
+  }
+  sortableTable(byId("weak"), [
+    { key: "title", label: "Oferta", num: false },
+    { key: "year", label: "Año" },
+    { key: "costo_nacional", label: "Costo nacionalizado", render: function(r){
+        return money(r.costo_nacional) + " (" + money(r.price_mxn) + " + VU " + money(r.vu) + ")"; } },
+    { key: "costo_puesto", label: "Costo puesto en " + M.sale_short, render: function(r){
+        return money(r.costo_puesto) + (r.colchon_incluido ? "" : " (sin colchón)"); } },
+    { key: "n_venta", label: "Anuncios " + M.sale_short },
+    { key: "mediana_venta", label: "Mediana " + M.sale_short, render: function(r){
+        return typeof r.mediana_venta === "number" ? money(r.mediana_venta) + " · referencia débil" : "—"; } },
+    { key: "url", label: "", sort: false, render: weakLink }
+  ], P.dealer_no_reference || [], "costo_puesto", false);
 
   // ---------- Solo en venta ----------
   byId("only-title").textContent = "Solo en " + M.sale_city;

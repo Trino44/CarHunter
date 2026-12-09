@@ -98,6 +98,30 @@ CREATE TABLE IF NOT EXISTS scrape_runs (
 
 -- Moneda del rango de precio de la busqueda (v4)
 ALTER TABLE scrape_runs ADD COLUMN IF NOT EXISTS currency TEXT;
+
+-- Ofertas de dealers (publicaciones de paginas de Facebook) (v5)
+CREATE TABLE IF NOT EXISTS dealer_offers (
+    id                  BIGSERIAL PRIMARY KEY,
+    dealer_name         TEXT,
+    dealer_url          TEXT NOT NULL,
+    stock_number        TEXT NOT NULL,
+    title               TEXT,
+    year                SMALLINT,
+    brand               TEXT,
+    model               TEXT,
+    price_usd           INTEGER,
+    price_mxn           INTEGER,
+    vu_nacional_mxn     INTEGER,
+    vf_fronterizo_mxn   INTEGER,
+    costo_nacional_mxn  INTEGER,
+    title_status        TEXT,
+    truncated           BOOLEAN NOT NULL DEFAULT FALSE,
+    location            TEXT,
+    post_text           TEXT,
+    first_seen_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (dealer_url, stock_number)
+);
 """
 
 
@@ -145,6 +169,52 @@ ON CONFLICT (facebook_item_id) DO UPDATE SET
     currency       = EXCLUDED.currency,
     last_seen_at   = NOW();
 """
+
+
+# Ofertas de dealers: INSERT o UPDATE segun (dealer_url, stock_number).
+# COALESCE: un dato nuevo vacio no borra el guardado (una publicacion truncada
+# no trae precios). post_text solo se reemplaza si el nuevo NO esta truncado o
+# si el guardado tambien lo estaba; truncated queda en FALSE una vez completo.
+# costo_nacional_mxn se recalcula con los valores resultantes (NULL si falta uno).
+UPSERT_DEALER_SQL = """
+INSERT INTO dealer_offers (
+    dealer_name, dealer_url, stock_number, title, year, brand, model,
+    price_usd, price_mxn, vu_nacional_mxn, vf_fronterizo_mxn, costo_nacional_mxn,
+    title_status, truncated, location, post_text
+)
+VALUES (
+    %(dealer_name)s, %(dealer_url)s, %(stock_number)s, %(title)s, %(year)s, %(brand)s, %(model)s,
+    %(price_usd)s, %(price_mxn)s, %(vu_nacional_mxn)s, %(vf_fronterizo_mxn)s, %(costo_nacional_mxn)s,
+    %(title_status)s, %(truncated)s, %(location)s, %(post_text)s
+)
+ON CONFLICT (dealer_url, stock_number) DO UPDATE SET
+    dealer_name        = COALESCE(EXCLUDED.dealer_name,       dealer_offers.dealer_name),
+    title              = COALESCE(EXCLUDED.title,             dealer_offers.title),
+    year               = COALESCE(EXCLUDED.year,              dealer_offers.year),
+    brand              = COALESCE(EXCLUDED.brand,             dealer_offers.brand),
+    model              = COALESCE(EXCLUDED.model,             dealer_offers.model),
+    price_usd          = COALESCE(EXCLUDED.price_usd,         dealer_offers.price_usd),
+    price_mxn          = COALESCE(EXCLUDED.price_mxn,         dealer_offers.price_mxn),
+    vu_nacional_mxn    = COALESCE(EXCLUDED.vu_nacional_mxn,   dealer_offers.vu_nacional_mxn),
+    vf_fronterizo_mxn  = COALESCE(EXCLUDED.vf_fronterizo_mxn, dealer_offers.vf_fronterizo_mxn),
+    costo_nacional_mxn = COALESCE(EXCLUDED.price_mxn,         dealer_offers.price_mxn)
+                       + COALESCE(EXCLUDED.vu_nacional_mxn,   dealer_offers.vu_nacional_mxn),
+    title_status       = COALESCE(EXCLUDED.title_status,      dealer_offers.title_status),
+    truncated          = dealer_offers.truncated AND EXCLUDED.truncated,
+    location           = COALESCE(EXCLUDED.location,          dealer_offers.location),
+    post_text          = CASE
+                             WHEN EXCLUDED.truncated AND NOT dealer_offers.truncated
+                             THEN dealer_offers.post_text
+                             ELSE COALESCE(EXCLUDED.post_text, dealer_offers.post_text)
+                         END,
+    last_seen_at       = NOW();
+"""
+
+DEALER_OFFER_FIELDS = (
+    "dealer_name", "dealer_url", "stock_number", "title", "year", "brand", "model",
+    "price_usd", "price_mxn", "vu_nacional_mxn", "vf_fronterizo_mxn", "costo_nacional_mxn",
+    "title_status", "truncated", "location", "post_text",
+)
 
 
 # Columnas que se leen para el reporte.
@@ -460,3 +530,50 @@ def fetch_ids_with_details(facebook_item_ids):
             return {row[0] for row in cursor.fetchall()}
     finally:
         connection.close()
+
+
+# ---------------------------------------------------------------------------
+# Ofertas de dealers
+# ---------------------------------------------------------------------------
+
+def save_dealer_offers(offers):
+    """Guarda ofertas de dealers (UPSERT). Cada una se confirma por separado.
+
+    Las ofertas sin dealer_url o stock_number se omiten. Devuelve cuantas se guardaron.
+    """
+    if not offers:
+        return 0
+
+    saved = 0
+    connection = get_connection()
+    try:
+        for offer in offers:
+            if not offer.get("dealer_url") or not offer.get("stock_number"):
+                continue
+            params = {field: offer.get(field) for field in DEALER_OFFER_FIELDS}
+            params["truncated"] = bool(params["truncated"])
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute(UPSERT_DEALER_SQL, params)
+                connection.commit()
+                saved += 1
+            except Exception as exc:
+                connection.rollback()
+                print(f"Database save error for dealer offer #{offer.get('stock_number')}: {exc}")
+    finally:
+        connection.close()
+
+    return saved
+
+
+def fetch_dealer_offers():
+    """Todas las ofertas de dealers guardadas."""
+    return _fetch_dicts(
+        """
+        SELECT id, dealer_name, dealer_url, stock_number, title, year, brand, model,
+               price_usd, price_mxn, vu_nacional_mxn, vf_fronterizo_mxn, costo_nacional_mxn,
+               title_status, truncated, location, post_text, first_seen_at, last_seen_at
+        FROM dealer_offers
+        ORDER BY costo_nacional_mxn ASC NULLS LAST, price_mxn ASC NULLS LAST;
+        """
+    )
