@@ -3,7 +3,7 @@
   "ciudad_compra": "ciudadjuarez",
   "moneda": "MXN",
   "madrina": 10000,
-  "tramites_slp": null,
+  "tramites_slp": 0,
   "reacondicionamiento": null,
   "colchon_porcentaje": null,
   "ganancia_minima": 15000,
