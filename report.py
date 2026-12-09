@@ -25,9 +25,29 @@ from alerts import compute_alerts
 REPORTS_DIR = "reports"
 DESCRIPTION_SNIPPET = 280
 
-LOCATION_LABELS = {
-    "elpaso": "El Paso, TX",
+CITY_LABELS = {
+    "sanluispotosi": "San Luis Potosí",
+    "ciudadjuarez": "Ciudad Juárez",
+    "elpaso": "El Paso",
+    "houston": "Houston",
+    "dallas": "Dallas",
+    "sanantonio": "San Antonio",
+    "austin": "Austin",
+    "albuquerque": "Albuquerque",
+    "phoenix": "Phoenix",
+    "tucson": "Tucson",
+    "la": "Los Ángeles",
+    "sandiego": "San Diego",
+    "fresno": "Fresno",
+    "sanjose": "San José",
 }
+
+
+def city_label(slug):
+    """Nombre legible de la ciudad; slugs desconocidos se muestran tal cual."""
+    if not slug:
+        return None
+    return CITY_LABELS.get(slug, slug)
 
 MONTHS_ES = [
     "ene", "feb", "mar", "abr", "may", "jun",
@@ -60,6 +80,25 @@ def _snippet(text, limit=DESCRIPTION_SNIPPET):
     return text[:limit - 1].rstrip() + "…"
 
 
+def seen_relative(value, now=None):
+    """'visto hoy' / 'hace 1 día' / 'hace N días' a partir de first_seen_at."""
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        value = value.astimezone()
+        now = (now or datetime.now().astimezone()).astimezone()
+    else:
+        now = now or datetime.now()
+        if now.tzinfo is not None:
+            now = now.astimezone().replace(tzinfo=None)
+    days = (now.date() - value.date()).days
+    if days <= 0:
+        return "visto hoy"
+    if days == 1:
+        return "hace 1 día"
+    return f"hace {days} días"
+
+
 def prepare_listing(row, run_started_at=None):
     """Convierte una fila de la base en el dict que usa el HTML."""
     first_seen = row.get("first_seen_at")
@@ -78,6 +117,7 @@ def prepare_listing(row, run_started_at=None):
         "original_price": row.get("original_price"),
         "location": row.get("location"),
         "search_location": row.get("search_location"),
+        "city_label": city_label(row.get("search_location")),
         "currency": row.get("currency"),
         "year": row.get("year"),
         "brand": row.get("brand"),
@@ -90,6 +130,7 @@ def prepare_listing(row, run_started_at=None):
         "description": _snippet(row.get("description")),
         "is_new": is_new,
         "first_seen": format_datetime_es(first_seen),
+        "seen_relative": seen_relative(first_seen),
         "alerts": compute_alerts(row),
     }
 
@@ -150,10 +191,10 @@ def write_report(rows, run_started_at=None, min_price=None, max_price=None,
 
     if isinstance(location, (list, tuple)):
         location_label = ", ".join(
-            LOCATION_LABELS.get(slug, slug) for slug in location
+            city_label(slug) for slug in location if slug
         ) or None
     else:
-        location_label = LOCATION_LABELS.get(location, location) if location else None
+        location_label = city_label(location)
 
     now = datetime.now()
     meta = {
@@ -279,55 +320,39 @@ select{height:44px;border-radius:16px;padding:0 14px;font:inherit;font-size:14px
 select option{color:#0b1020}
 .count{color:var(--muted);font-size:13px;margin:0 0 14px 6px}
 
-/* ---------- Tarjetas ---------- */
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:22px}
-.card{padding:12px;display:flex;flex-direction:column;transition:transform .25s ease,box-shadow .25s ease}
-.card:hover{transform:translateY(-4px);
-  box-shadow:0 26px 60px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.5),inset 0 0 30px rgba(255,255,255,.06)}
-.media{position:relative;aspect-ratio:16/10;border-radius:20px;overflow:hidden;background:rgba(255,255,255,.05)}
-.media img{width:100%;height:100%;object-fit:cover;display:block}
+/* ---------- Lista ---------- */
+.list{display:flex;flex-direction:column;gap:12px}
+.row{--radius:22px;padding:12px;display:grid;grid-template-columns:168px minmax(0,1fr) auto;gap:18px;align-items:center;
+  transition:background .2s ease}
+.row:hover{background:linear-gradient(140deg,rgba(255,255,255,.22),rgba(255,255,255,.09) 55%,rgba(255,255,255,.12))}
+.thumb{position:relative;width:168px;height:112px;border-radius:16px;overflow:hidden;background:rgba(255,255,255,.05)}
+.thumb img{width:100%;height:100%;object-fit:cover;display:block}
 .ph{width:100%;height:100%;display:grid;place-items:center;
   background:linear-gradient(140deg,rgba(61,123,255,.25),rgba(177,77,255,.18),rgba(0,212,200,.18))}
-.ph svg{width:64px;height:64px;opacity:.55}
-.badge{position:absolute;top:10px;left:10px;padding:6px 12px;border-radius:999px;font-size:11px;font-weight:800;
+.ph svg{width:44px;height:44px;opacity:.55}
+.badge{position:absolute;top:7px;left:7px;padding:4px 9px;border-radius:999px;font-size:10px;font-weight:800;
   letter-spacing:.1em;color:#06101f;background:linear-gradient(145deg,#d8f0ff,#8fd0ff);
   box-shadow:0 4px 16px rgba(143,208,255,.55),inset 0 1px 0 #fff}
-.body{padding:14px 8px 6px;display:flex;flex-direction:column;gap:10px;flex:1}
-.price-row{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
-.price{font-size:28px;font-weight:750;letter-spacing:-.03em}
-.was{color:var(--faint);text-decoration:line-through;font-size:15px}
-.title{font-size:16px;font-weight:600;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.meta{display:flex;flex-wrap:wrap;gap:6px}
-.pill{font-size:12px;font-weight:600;color:var(--muted);padding:5px 10px;border-radius:999px;
-  background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.10)}
-.loc{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:13px}
-.loc svg{width:14px;height:14px;opacity:.7}
-.desc{color:var(--muted);font-size:13px;line-height:1.45}
-.alerts{display:flex;flex-direction:column;gap:6px}
-.alert{display:flex;gap:10px;align-items:flex-start;padding:9px 11px;border-radius:14px;font-size:12.5px;line-height:1.35;
-  border:1px solid transparent}
-.alert b{white-space:nowrap}
-.alert span{color:var(--muted)}
-.alert.danger{background:rgba(255,90,110,.14);border-color:rgba(255,122,138,.30)}
-.alert.danger b{color:var(--danger)}
-.alert.warning{background:rgba(255,200,80,.12);border-color:rgba(255,211,107,.28)}
-.alert.warning b{color:var(--warning)}
-.alert.good{background:rgba(80,240,170,.11);border-color:rgba(111,242,180,.26)}
-.alert.good b{color:var(--good)}
-.alert.info{background:rgba(120,190,255,.11);border-color:rgba(143,208,255,.26)}
-.alert.info b{color:var(--accent)}
-.dot{width:8px;height:8px;border-radius:50%;margin-top:4px;flex:none;box-shadow:0 0 10px currentColor}
-.danger .dot{background:var(--danger);color:var(--danger)}
-.warning .dot{background:var(--warning);color:var(--warning)}
-.good .dot{background:var(--good);color:var(--good)}
-.info .dot{background:var(--accent);color:var(--accent)}
-.foot{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 6px 4px;margin-top:auto}
-.seen{font-size:12px;color:var(--faint)}
+.data{min-width:0;display:flex;flex-direction:column;gap:7px}
+.l1{display:flex;align-items:baseline;gap:12px;min-width:0}
+.price{font-size:22px;font-weight:750;letter-spacing:-.02em;white-space:nowrap;flex:none}
+.was{color:var(--faint);text-decoration:line-through;font-size:14px;white-space:nowrap;flex:none}
+.title{font-size:16px;font-weight:600;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.l2{font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.l3{display:flex;flex-wrap:wrap;gap:6px}
+.apill{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-weight:650;padding:3px 9px;border-radius:999px;
+  border:1px solid transparent;cursor:help;white-space:nowrap}
+.apill.danger{background:rgba(255,90,110,.14);border-color:rgba(255,122,138,.30);color:var(--danger)}
+.apill.warning{background:rgba(255,200,80,.12);border-color:rgba(255,211,107,.28);color:var(--warning)}
+.apill.good{background:rgba(80,240,170,.11);border-color:rgba(111,242,180,.26);color:var(--good)}
+.apill.info{background:rgba(120,190,255,.11);border-color:rgba(143,208,255,.26);color:var(--accent)}
+.dot{width:6px;height:6px;border-radius:50%;flex:none;background:currentColor;box-shadow:0 0 8px currentColor}
+.act{align-self:center}
 a.btn{white-space:nowrap;flex:none;display:inline-flex;align-items:center;gap:6px;text-decoration:none;color:var(--text);font-weight:650;font-size:13px;
   padding:10px 14px;border-radius:14px;background:rgba(255,255,255,.10);border:1px solid rgba(255,255,255,.18);
   box-shadow:inset 0 1px 0 rgba(255,255,255,.3);transition:background .18s ease}
 a.btn:hover{background:rgba(255,255,255,.2)}
-.empty{padding:48px;text-align:center;color:var(--muted);grid-column:1/-1}
+.empty{padding:48px;text-align:center;color:var(--muted)}
 footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
 
 @media (max-width:640px){
@@ -335,6 +360,16 @@ footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
   header.hero{padding:22px}
   h1{font-size:24px}
   .stat{min-width:0;flex:1 1 40%}
+  .row{grid-template-columns:96px minmax(0,1fr);gap:12px;align-items:start}
+  .thumb{width:96px;height:72px;border-radius:12px}
+  .ph svg{width:30px;height:30px}
+  .badge{top:4px;left:4px;padding:3px 6px;font-size:8.5px}
+  .l1{flex-wrap:wrap;gap:2px 10px}
+  .title{flex-basis:100%}
+  .price{font-size:19px}
+  .l2{white-space:normal}
+  .act{grid-column:1/-1}
+  .act a.btn{width:100%;justify-content:center}
 }
 </style>
 </head>
@@ -365,6 +400,7 @@ footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
       <input id="q" type="search" placeholder="Buscar marca, modelo o ciudad…" autocomplete="off">
     </label>
     <div class="chips" id="chips"></div>
+    <div class="chips" id="cities" aria-label="Ciudades"></div>
     <select id="sort" aria-label="Ordenar">
       <option value="new">Nuevos primero</option>
       <option value="price_asc">Precio: menor a mayor</option>
@@ -375,7 +411,7 @@ footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
   </div>
 
   <div class="count" id="count"></div>
-  <main class="grid" id="grid"></main>
+  <main class="list" id="list"></main>
   <footer id="footer"></footer>
 </div>
 
@@ -387,7 +423,6 @@ footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
   var M = P.meta || {}, S = P.summary || {}, L = P.listings || [];
 
   var CAR_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 16l1.5-5.2A2 2 0 0 1 8.4 9.4h7.2a2 2 0 0 1 1.9 1.4L19 16"/><rect x="3" y="16" width="18" height="4" rx="1.5"/></svg>';
-  var PIN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></svg>';
 
   // "$240,000 MXN" / "$4,800 USD" (sin moneda si cur esta vacio)
   function money(n, cur){
@@ -444,7 +479,7 @@ footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
     ["reduced", "Rebajados", function(i){ return hasCode(i, "reduced"); }],
     ["alerts", "Con alertas", function(i){ return hasLevel(i, ["danger", "warning"]); }]
   ];
-  var state = { filter: S.new > 0 ? "new" : "all", sort: "new", q: "" };
+  var state = { filter: S.new > 0 ? "new" : "all", sort: "new", q: "", city: "" };
 
   var chipsBox = document.getElementById("chips");
   FILTERS.forEach(function(f){
@@ -457,6 +492,31 @@ footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
     chipsBox.appendChild(b);
   });
 
+  // Chips de ciudad (solo si hay 2 o mas ciudades)
+  var citiesBox = document.getElementById("cities");
+  var cityMap = {}, cityOrder = [];
+  L.forEach(function(i){
+    var k = i.search_location;
+    if (!k) return;
+    if (!cityMap[k]){ cityMap[k] = { label: i.city_label || k, n: 0 }; cityOrder.push(k); }
+    cityMap[k].n++;
+  });
+  if (cityOrder.length >= 2){
+    cityOrder.sort(function(a, b){ return cityMap[a].label.localeCompare(cityMap[b].label, "es"); });
+    [["", "Todas", L.length]].concat(cityOrder.map(function(k){ return [k, cityMap[k].label, cityMap[k].n]; }))
+      .forEach(function(c){
+        var b = el("button", "chip");
+        b.type = "button";
+        b.dataset.key = c[0];
+        b.appendChild(el("span", "", c[1]));
+        b.appendChild(el("span", "n", c[2]));
+        b.addEventListener("click", function(){ state.city = c[0]; render(); });
+        citiesBox.appendChild(b);
+      });
+  } else {
+    citiesBox.style.display = "none";
+  }
+
   document.getElementById("q").addEventListener("input", function(e){ state.q = norm(e.target.value); render(); });
   document.getElementById("sort").addEventListener("change", function(e){ state.sort = e.target.value; render(); });
 
@@ -468,81 +528,70 @@ footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
     year_asc: function(a, b){ return (a.year || 0) - (b.year || 0); }
   };
 
-  // ---------- Tarjeta ----------
-  function card(item){
-    var c = el("article", "card glass");
+  // ---------- Fila ----------
+  function placeholder(){ var ph = el("div", "ph"); ph.innerHTML = CAR_SVG; return ph; }
 
-    var media = el("div", "media");
+  function row(item){
+    var r = el("article", "row glass");
+
+    var thumb = el("div", "thumb");
     if (typeof item.image === "string" && item.image.indexOf("https://") === 0){
       var img = document.createElement("img");
       img.loading = "lazy";
       img.referrerPolicy = "no-referrer";
       img.alt = item.title || "Vehículo";
       img.src = item.image;
-      img.addEventListener("error", function(){
-        var ph = el("div", "ph"); ph.innerHTML = CAR_SVG; img.replaceWith(ph);
-      });
-      media.appendChild(img);
+      img.addEventListener("error", function(){ img.replaceWith(placeholder()); });
+      thumb.appendChild(img);
     } else {
-      var ph = el("div", "ph"); ph.innerHTML = CAR_SVG; media.appendChild(ph);
+      thumb.appendChild(placeholder());
     }
-    if (item.is_new) media.appendChild(el("div", "badge", "NUEVO"));
-    c.appendChild(media);
+    if (item.is_new) thumb.appendChild(el("div", "badge", "NUEVO"));
+    r.appendChild(thumb);
 
-    var body = el("div", "body");
+    var data = el("div", "data");
 
-    var pr = el("div", "price-row");
-    pr.appendChild(el("div", "price", money(item.price, cur(item))));
-    if (typeof item.original_price === "number" && item.original_price > item.price)
-      pr.appendChild(el("div", "was", money(item.original_price, cur(item))));
-    body.appendChild(pr);
+    // Linea 1: precio, precio anterior, titulo
+    var l1 = el("div", "l1");
+    l1.appendChild(el("div", "price", money(item.price, cur(item))));
+    if (typeof item.original_price === "number" && typeof item.price === "number" && item.original_price > item.price)
+      l1.appendChild(el("div", "was", money(item.original_price, cur(item))));
+    var t = el("div", "title", item.title || "Sin título");
+    t.title = item.title || "";
+    l1.appendChild(t);
+    data.appendChild(l1);
 
-    body.appendChild(el("div", "title", item.title || "Sin título"));
+    // Linea 2: ciudad · ubicacion · millas · transmision · antiguedad
+    var parts = [];
+    if (item.city_label) parts.push(item.city_label);
+    if (item.location) parts.push(item.location);
+    if (typeof item.mileage === "number") parts.push(item.mileage.toLocaleString("en-US") + " mi");
+    if (item.transmission) parts.push(item.transmission);
+    if (item.seen_relative) parts.push(item.seen_relative);
+    if (parts.length) data.appendChild(el("div", "l2", parts.join(" · ")));
 
-    var meta = el("div", "meta");
-    if (item.year) meta.appendChild(el("span", "pill", item.year));
-    if (typeof item.mileage === "number") meta.appendChild(el("span", "pill", item.mileage.toLocaleString("en-US") + " mi"));
-    if (item.transmission) meta.appendChild(el("span", "pill", item.transmission));
-    if (item.fuel_type) meta.appendChild(el("span", "pill", item.fuel_type));
-    if (item.search_location) meta.appendChild(el("span", "pill", item.search_location));
-    if (meta.childNodes.length) body.appendChild(meta);
-
-    if (item.location){
-      var loc = el("div", "loc");
-      var icon = el("span"); icon.innerHTML = PIN_SVG; icon.style.display = "flex";
-      loc.appendChild(icon);
-      loc.appendChild(el("span", "", item.location));
-      body.appendChild(loc);
-    }
-
-    if (item.description) body.appendChild(el("div", "desc", item.description));
-
+    // Linea 3: alertas compactas (detalle en tooltip)
     if (item.alerts && item.alerts.length){
-      var box = el("div", "alerts");
+      var l3 = el("div", "l3");
       item.alerts.forEach(function(a){
-        var row = el("div", "alert " + a.level);
-        row.appendChild(el("i", "dot"));
-        var txt = el("div");
-        txt.appendChild(el("b", "", a.label));
-        txt.appendChild(document.createTextNode(" "));
-        txt.appendChild(el("span", "", a.detail));
-        row.appendChild(txt);
-        box.appendChild(row);
+        var p = el("span", "apill " + a.level);
+        p.appendChild(el("i", "dot"));
+        p.appendChild(el("span", "", a.label));
+        if (a.detail) p.title = String(a.detail);
+        l3.appendChild(p);
       });
-      body.appendChild(box);
+      data.appendChild(l3);
     }
+    r.appendChild(data);
 
-    var foot = el("div", "foot");
-    foot.appendChild(el("span", "seen", item.first_seen ? "Visto desde " + item.first_seen : ""));
+    var act = el("div", "act");
     if (typeof item.url === "string" && item.url.indexOf("https://www.facebook.com/") === 0){
-      var a = el("a", "btn", "Ver anuncio ↗");
+      var a = el("a", "btn", "Ver ↗");
       a.href = item.url; a.target = "_blank"; a.rel = "noopener noreferrer";
-      foot.appendChild(a);
+      act.appendChild(a);
     }
-    body.appendChild(foot);
-
-    c.appendChild(body);
-    return c;
+    r.appendChild(act);
+    return r;
   }
 
   // ---------- Render ----------
@@ -550,18 +599,22 @@ footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
     Array.prototype.forEach.call(chipsBox.children, function(b){
       b.classList.toggle("on", b.dataset.key === state.filter);
     });
+    Array.prototype.forEach.call(citiesBox.children, function(b){
+      b.classList.toggle("on", b.dataset.key === state.city);
+    });
     var f = FILTERS.filter(function(x){ return x[0] === state.filter; })[0];
     var items = L.filter(f[2]).filter(function(i){
+      if (state.city && i.search_location !== state.city) return false;
       if (!state.q) return true;
-      return norm([i.title, i.brand, i.model, i.location, i.search_location, i.year].join(" ")).indexOf(state.q) >= 0;
+      return norm([i.title, i.brand, i.model, i.location, i.search_location, i.city_label, i.year].join(" ")).indexOf(state.q) >= 0;
     }).sort(SORTS[state.sort]);
 
-    var grid = document.getElementById("grid");
-    grid.replaceChildren();
+    var list = document.getElementById("list");
+    list.replaceChildren();
     if (!items.length){
-      grid.appendChild(el("div", "empty glass", "No hay anuncios con este filtro."));
+      list.appendChild(el("div", "empty glass", "No hay anuncios con este filtro."));
     } else {
-      items.forEach(function(i){ grid.appendChild(card(i)); });
+      items.forEach(function(i){ list.appendChild(row(i)); });
     }
     document.getElementById("count").textContent = "Mostrando " + items.length + " de " + L.length;
   }
