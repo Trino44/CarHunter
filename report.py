@@ -184,12 +184,19 @@ def write_report(rows, run_started_at=None, min_price=None, max_price=None,
                  location=None, open_browser=True, currency="USD"):
     """Genera el reporte a partir de filas de la base y lo guarda en reports/.
 
-    location puede ser un slug ("elpaso") o una lista de slugs (varias ciudades).
+    El encabezado muestra las ciudades reales de los anuncios (search_location).
+    location (slug o lista de slugs) solo se usa si ningun anuncio la trae.
     Devuelve la ruta del archivo.
     """
     listings = [prepare_listing(row, run_started_at) for row in rows]
 
-    if isinstance(location, (list, tuple)):
+    row_cities = sorted(
+        {item["city_label"] for item in listings if item["city_label"]},
+        key=str.casefold,
+    )
+    if row_cities:
+        location_label = ", ".join(row_cities)
+    elif isinstance(location, (list, tuple)):
         location_label = ", ".join(
             city_label(slug) for slug in location if slug
         ) or None
@@ -641,7 +648,7 @@ def main():
                         help="No abrir el navegador.")
     args = parser.parse_args()
 
-    from config import MARKETPLACE_LOCATION, MIN_PRICE, MAX_PRICE
+    from config import MIN_PRICE, MAX_PRICE
     from database import fetch_all_listings, fetch_latest_run, fetch_run_listings
 
     latest = None if args.all else fetch_latest_run()
@@ -653,7 +660,6 @@ def main():
             run_started_at=latest["started_at"],
             min_price=latest["min_price"],
             max_price=latest["max_price"],
-            location=MARKETPLACE_LOCATION,
             open_browser=not args.no_open,
             currency=latest.get("currency") or "USD",
         )
@@ -663,7 +669,6 @@ def main():
             rows,
             min_price=MIN_PRICE,
             max_price=MAX_PRICE,
-            location=MARKETPLACE_LOCATION,
             open_browser=not args.no_open,
         )
 

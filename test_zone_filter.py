@@ -5,7 +5,7 @@ No abre navegador ni toca la base de datos.
 
 import json
 
-from main import allowed_locations_map, filter_by_zone
+from zones import allowed_locations_map, filter_by_zone
 
 with open("locations.json", "r", encoding="utf-8") as file:
     ALLOWED_MAP = allowed_locations_map(json.load(file))

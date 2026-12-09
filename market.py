@@ -1,0 +1,711 @@
+"""
+market.py - Reporte de MERCADO: compara precios entre la ciudad de venta
+(SLP) y la ciudad de compra (Juarez) y lista prospectos de compra.
+
+Solo LEE la base de datos (no hace scraping). Costos y metas en costos.json.
+
+Uso:
+    python market.py            -> genera reports/mercado_*.html y lo abre
+    python market.py --no-open  -> lo genera sin abrir el navegador
+
+Las funciones de analisis son puras (se prueban sin BD en test_market.py).
+"""
+
+import argparse
+import json
+import os
+import webbrowser
+from datetime import datetime
+from pathlib import Path
+
+from alerts import compute_alerts
+from report import HTML_TEMPLATE, _json_for_script, city_label, format_datetime_es
+from zones import allowed_locations_map, filter_by_zone
+
+
+COSTS_FILE = "costos.json"
+LOCATIONS_FILE = "locations.json"
+REPORTS_DIR = "reports"
+
+# Los rangos de anios se alinean a este anio: con 3 -> 2014-2016, 2017-2019, 2020-2022.
+YEAR_ANCHOR = 2020
+
+# Costos opcionales (null en costos.json = aun no capturado).
+OPTIONAL_COSTS = ("tramites_slp", "reacondicionamiento", "colchon_porcentaje")
+
+# Nombres cortos para encabezados de tabla (desconocidas -> nombre completo).
+CITY_SHORT = {
+    "sanluispotosi": "SLP",
+    "ciudadjuarez": "Juárez",
+}
+
+COST_LABELS = {
+    "madrina": "Madrina",
+    "tramites_slp": "Trámites SLP",
+    "reacondicionamiento": "Reacondicionamiento",
+    "colchon_porcentaje": "Colchón (%)",
+}
+
+
+# ============================================================
+# ANALISIS (funciones puras)
+# ============================================================
+
+def year_range(year, size):
+    """(inicio, fin) del rango de 'size' anios que contiene a 'year'."""
+    size = max(1, int(size))
+    start = YEAR_ANCHOR + ((year - YEAR_ANCHOR) // size) * size
+    return start, start + size - 1
+
+
+def range_label(start, end):
+    return str(start) if start == end else f"{start}–{end}"
+
+
+def median(values):
+    values = sorted(values)
+    if not values:
+        return None
+    middle = len(values) // 2
+    if len(values) % 2:
+        return values[middle]
+    return (values[middle - 1] + values[middle]) // 2
+
+
+def _key_text(text):
+    return " ".join(str(text or "").split()).casefold()
+
+
+def has_bait_alert(listing):
+    return any(a["code"] == "bait" for a in compute_alerts(listing))
+
+
+def is_usable(listing):
+    """Sirve para estadisticas: precio, anio, marca y modelo, y sin alerta de enganche."""
+    return (
+        isinstance(listing.get("price"), int)
+        and listing["price"] > 0
+        and isinstance(listing.get("year"), int)
+        and bool(_key_text(listing.get("brand")))
+        and bool(_key_text(listing.get("model")))
+        and not has_bait_alert(listing)
+    )
+
+
+def select_market_listings(rows, costs, allowed_map):
+    """Anuncios en la moneda del reporte, de las dos ciudades, dentro de su zona.
+
+    Devuelve (conservados, descartados_por_zona).
+    """
+    cities = (costs["ciudad_venta"], costs["ciudad_compra"])
+    currency = costs.get("moneda") or "MXN"
+    candidates = [
+        row for row in rows
+        if row.get("currency") == currency and row.get("search_location") in cities
+    ]
+    return filter_by_zone(candidates, allowed_map)
+
+
+def group_key(listing, size):
+    start, end = year_range(listing["year"], size)
+    return (_key_text(listing["brand"]), _key_text(listing["model"]), start, end)
+
+
+def missing_costs(costs):
+    return [name for name in OPTIONAL_COSTS if costs.get(name) is None]
+
+
+def captured_costs(costs, sale_price):
+    """Suma de los costos capturados (madrina incluida) para un precio de venta."""
+    total = costs.get("madrina") or 0
+    total += costs.get("tramites_slp") or 0
+    total += costs.get("reacondicionamiento") or 0
+    if costs.get("colchon_porcentaje") is not None:
+        total += costs["colchon_porcentaje"] / 100 * sale_price
+    return total
+
+
+def confidence(n_sale, n_buy, costs):
+    if n_sale >= 6 and n_buy >= 4:
+        return "alta"
+    if (n_sale >= costs.get("minimo_anuncios_venta", 3)
+            and n_buy >= costs.get("minimo_anuncios_compra", 2)):
+        return "media"
+    return "baja"
+
+
+def build_groups(listings, costs):
+    """Agrupa por (marca, modelo, rango de anios) y calcula medianas y ganancias.
+
+    listings: anuncios ya filtrados por zona. Los no utilizables se ignoran.
+    Devuelve una lista de dicts, uno por grupo.
+    """
+    sale_city = costs["ciudad_venta"]
+    buy_city = costs["ciudad_compra"]
+    size = costs.get("anios_por_grupo") or 3
+    madrina = costs.get("madrina") or 0
+    missing = missing_costs(costs)
+
+    buckets = {}
+    for listing in listings:
+        if not is_usable(listing):
+            continue
+        city = listing.get("search_location")
+        if city not in (sale_city, buy_city):
+            continue
+        key = group_key(listing, size)
+        bucket = buckets.setdefault(key, {
+            "brand": " ".join(str(listing["brand"]).split()),
+            "model": " ".join(str(listing["model"]).split()),
+            "sale": [],
+            "buy": [],
+        })
+        bucket["sale" if city == sale_city else "buy"].append(listing["price"])
+
+    groups = []
+    for (brand_key, model_key, start, end), bucket in buckets.items():
+        n_sale, n_buy = len(bucket["sale"]), len(bucket["buy"])
+        sale_median = median(bucket["sale"])
+        buy_median = median(bucket["buy"])
+
+        gross = net = None
+        if sale_median is not None and buy_median is not None:
+            gross = sale_median - buy_median - madrina
+            if not missing:
+                net = round(
+                    gross
+                    - costs["tramites_slp"]
+                    - costs["reacondicionamiento"]
+                    - costs["colchon_porcentaje"] / 100 * sale_median
+                )
+
+        groups.append({
+            "key": [brand_key, model_key, start, end],
+            "brand": bucket["brand"],
+            "model": bucket["model"],
+            "years": range_label(start, end),
+            "year_start": start,
+            "n_venta": n_sale,
+            "n_compra": n_buy,
+            "mediana_venta": sale_median,
+            "mediana_compra": buy_median,
+            "precio_min_compra": min(bucket["buy"]) if bucket["buy"] else None,
+            "confianza": confidence(n_sale, n_buy, costs),
+            "ganancia_bruta": gross,
+            "ganancia_neta": net,
+        })
+
+    return groups
+
+
+def ranking_value(group):
+    """Ganancia neta si existe; si no, la bruta."""
+    if group["ganancia_neta"] is not None:
+        return group["ganancia_neta"]
+    return group["ganancia_bruta"]
+
+
+def rank_groups(groups):
+    """Grupos comparables (con anuncios en ambas ciudades), de mayor a menor ganancia."""
+    comparable = [g for g in groups if g["ganancia_bruta"] is not None]
+    return sorted(comparable, key=lambda g: (-ranking_value(g), g["brand"], g["model"]))
+
+
+def only_in_sale_city(groups):
+    rows = [g for g in groups if g["n_venta"] > 0 and g["n_compra"] == 0]
+    return sorted(rows, key=lambda g: (-g["n_venta"], g["brand"], g["model"], g["year_start"]))
+
+
+def find_prospects(listings, groups, costs):
+    """Anuncios de la ciudad de compra con ganancia estimada >= ganancia_minima."""
+    size = costs.get("anios_por_grupo") or 3
+    min_sale = costs.get("minimo_anuncios_venta", 3)
+    goal = costs.get("ganancia_minima") or 0
+    complete = not missing_costs(costs)
+    by_key = {tuple(g["key"]): g for g in groups}
+
+    prospects = []
+    for listing in listings:
+        if listing.get("search_location") != costs["ciudad_compra"] or not is_usable(listing):
+            continue
+        group = by_key.get(group_key(listing, size))
+        if not group or group["n_venta"] < min_sale:
+            continue
+        sale_median = group["mediana_venta"]
+        profit = round(sale_median - listing["price"] - captured_costs(costs, sale_median))
+        if profit < goal:
+            continue
+        prospects.append({
+            "listing": listing,
+            "group": group,
+            "ganancia_estimada": profit,
+            "costos_completos": complete,
+        })
+
+    prospects.sort(key=lambda p: -p["ganancia_estimada"])
+    return prospects
+
+
+def observed_span(listings):
+    """(primer first_seen, ultimo first_seen, dias calendario observados)."""
+    dates = [l["first_seen_at"] for l in listings if l.get("first_seen_at") is not None]
+    if not dates:
+        return None, None, 0
+    first, last = min(dates), max(dates)
+    return first, last, (last.date() - first.date()).days + 1
+
+
+def analyze(rows, costs, allowed_map):
+    """Analisis completo. Devuelve un dict con todo lo que usan la consola y el HTML."""
+    listings, discarded = select_market_listings(rows, costs, allowed_map)
+    groups = build_groups(listings, costs)
+    first, last, days = observed_span(listings)
+
+    per_city = {}
+    for city in (costs["ciudad_venta"], costs["ciudad_compra"]):
+        city_rows = [l for l in listings if l.get("search_location") == city]
+        per_city[city] = {
+            "total": len(city_rows),
+            "usable": sum(1 for l in city_rows if is_usable(l)),
+            "zone_discarded": len(discarded.get(city, [])),
+        }
+
+    return {
+        "listings": listings,
+        "groups": groups,
+        "ranking": rank_groups(groups),
+        "only_sale": only_in_sale_city(groups),
+        "prospects": find_prospects(listings, groups, costs),
+        "per_city": per_city,
+        "first_seen": first,
+        "last_seen": last,
+        "days": days,
+        "missing_costs": missing_costs(costs),
+    }
+
+
+# ============================================================
+# SALIDA
+# ============================================================
+
+def money(amount, currency="MXN"):
+    if amount is None:
+        return "—"
+    return f"${round(amount):,} {currency}"
+
+
+def print_console(result, costs, limit_models=10, limit_prospects=5):
+    currency = costs.get("moneda") or "MXN"
+    sale = city_label(costs["ciudad_venta"])
+    buy = city_label(costs["ciudad_compra"])
+
+    for city, info in result["per_city"].items():
+        print(f"{city_label(city)}: {info['total']} anuncios "
+              f"({info['usable']} utilizables, {info['zone_discarded']} fuera de zona)")
+    print(f"Días observados: {result['days']}  ·  Grupos comparables: {len(result['ranking'])}")
+    if result["missing_costs"]:
+        print("Costos FALTANTES: " + ", ".join(COST_LABELS[c] for c in result["missing_costs"])
+              + " (ganancia neta = no disponible)")
+
+    print(f"\nTop {limit_models} modelos (venta {sale} / compra {buy}):")
+    if not result["ranking"]:
+        print("  (sin grupos comparables)")
+    for i, g in enumerate(result["ranking"][:limit_models], start=1):
+        net = money(g["ganancia_neta"], currency) if g["ganancia_neta"] is not None else "—"
+        print(f"  {i:>2}. {g['brand']} {g['model']} {g['years']}: "
+              f"{g['n_venta']}/{g['n_compra']} anuncios, "
+              f"mediana {money(g['mediana_venta'], currency)} vs {money(g['mediana_compra'], currency)}, "
+              f"bruta {money(g['ganancia_bruta'], currency)}, neta {net}, confianza {g['confianza']}")
+
+    print(f"\nTop {limit_prospects} prospectos en {buy} "
+          f"(ganancia mínima {money(costs.get('ganancia_minima'), currency)}):")
+    if not result["prospects"]:
+        print("  (ninguno)")
+    for i, p in enumerate(result["prospects"][:limit_prospects], start=1):
+        l = p["listing"]
+        note = "" if p["costos_completos"] else " (solo costos capturados)"
+        print(f"  {i}. {money(p['ganancia_estimada'], currency)}{note} · "
+              f"{l.get('title')} · {money(l['price'], currency)} · {l.get('location')} · {l.get('url')}")
+
+
+def _group_payload(g):
+    return {k: v for k, v in g.items() if k != "key"}
+
+
+def build_payload(result, costs, generated_at):
+    currency = costs.get("moneda") or "MXN"
+    costs_used = []
+    for name in ("madrina",) + OPTIONAL_COSTS:
+        value = costs.get(name)
+        if value is not None:
+            text = f"{value}%" if name == "colchon_porcentaje" else money(value, currency)
+            costs_used.append({"label": COST_LABELS[name], "value": text})
+
+    prospects = []
+    for p in result["prospects"]:
+        l, g = p["listing"], p["group"]
+        prospects.append({
+            "title": l.get("title"),
+            "price": l.get("price"),
+            "location": l.get("location"),
+            "url": l.get("url"),
+            "image": l.get("image_url"),
+            "year": l.get("year"),
+            "mileage": l.get("mileage"),
+            "group": f"{g['brand']} {g['model']} {g['years']}",
+            "n_venta": g["n_venta"],
+            "mediana_venta": g["mediana_venta"],
+            "confianza": g["confianza"],
+            "ganancia": p["ganancia_estimada"],
+            "completa": p["costos_completos"],
+        })
+
+    return {
+        "meta": {
+            "currency": currency,
+            "sale_city": city_label(costs["ciudad_venta"]),
+            "buy_city": city_label(costs["ciudad_compra"]),
+            "sale_short": CITY_SHORT.get(costs["ciudad_venta"], city_label(costs["ciudad_venta"])),
+            "buy_short": CITY_SHORT.get(costs["ciudad_compra"], city_label(costs["ciudad_compra"])),
+            "per_city": [
+                {"city": city_label(c), **info} for c, info in result["per_city"].items()
+            ],
+            "days": result["days"],
+            "first_seen": format_datetime_es(result["first_seen"]),
+            "last_seen": format_datetime_es(result["last_seen"]),
+            "comparable": len(result["ranking"]),
+            "costs_used": costs_used,
+            "costs_missing": [COST_LABELS[c] for c in result["missing_costs"]],
+            "goal": costs.get("ganancia_minima"),
+            "min_sale": costs.get("minimo_anuncios_venta"),
+            "generated_at": generated_at,
+        },
+        "ranking": [_group_payload(g) for g in result["ranking"]],
+        "only_sale": [_group_payload(g) for g in result["only_sale"]],
+        "prospects": prospects,
+    }
+
+
+def _base_css():
+    """Reutiliza el CSS del reporte de anuncios (report.py)."""
+    start = HTML_TEMPLATE.index("<style>") + len("<style>")
+    return HTML_TEMPLATE[start:HTML_TEMPLATE.index("</style>")]
+
+
+def build_html(payload):
+    return (
+        MARKET_TEMPLATE
+        .replace("__BASE_CSS__", _base_css())
+        .replace("__PAYLOAD__", _json_for_script(payload))
+    )
+
+
+def write_market_report(result, costs, open_browser=True):
+    now = datetime.now()
+    payload = build_payload(result, costs, format_datetime_es(now))
+    os.makedirs(REPORTS_DIR, exist_ok=True)
+    path = Path(REPORTS_DIR) / f"mercado_{now:%Y%m%d_%H%M%S}.html"
+    path.write_text(build_html(payload), encoding="utf-8")
+    if open_browser:
+        webbrowser.open(path.resolve().as_uri())
+    return str(path)
+
+
+def load_json(path):
+    with open(path, "r", encoding="utf-8") as file:
+        return json.load(file)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Reporte de mercado (solo lee la BD).")
+    parser.add_argument("--no-open", action="store_true", help="No abrir el navegador.")
+    args = parser.parse_args()
+
+    costs = load_json(COSTS_FILE)
+    allowed_map = allowed_locations_map(load_json(LOCATIONS_FILE))
+
+    from database import fetch_all_listings
+    rows = fetch_all_listings()
+
+    result = analyze(rows, costs, allowed_map)
+    print_console(result, costs)
+
+    path = write_market_report(result, costs, open_browser=not args.no_open)
+    print(f"\nReporte de mercado: {path}")
+
+
+MARKET_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CarHunter · Mercado</title>
+<style>
+__BASE_CSS__
+/* ---------- Mercado ---------- */
+section{margin-top:30px}
+h2{font-size:20px;letter-spacing:-.01em;margin:0 0 6px 6px}
+.hint{color:var(--muted);font-size:13px;margin:0 0 14px 6px}
+.costs{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.cost{font-size:12.5px;font-weight:650;padding:5px 11px;border-radius:999px;
+  background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);color:var(--muted)}
+.cost.missing{color:var(--warning);background:rgba(255,200,80,.14);border-color:rgba(255,211,107,.45)}
+.tablewrap{--radius:22px;padding:6px;overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th,td{padding:10px 12px;text-align:right;white-space:nowrap}
+th{white-space:normal;vertical-align:bottom}
+th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
+th{color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.06em;font-weight:700;
+  cursor:pointer;user-select:none;border-bottom:1px solid rgba(255,255,255,.14)}
+th:hover{color:var(--text)}
+th.on::after{content:" ▾"}
+th.on.asc::after{content:" ▴"}
+td{border-bottom:1px solid rgba(255,255,255,.06)}
+tr:last-child td{border-bottom:0}
+tbody tr:hover td{background:rgba(255,255,255,.05)}
+tr.low td{color:var(--faint)}
+td.pos{color:var(--good);font-weight:700}
+td.neg{color:var(--danger);font-weight:700}
+tr.low td.pos,tr.low td.neg{color:var(--faint)}
+td.pending{color:var(--faint);font-style:italic}
+.conf{font-size:11.5px;font-weight:700;padding:3px 9px;border-radius:999px;border:1px solid transparent}
+.conf.alta{color:var(--good);background:rgba(80,240,170,.11);border-color:rgba(111,242,180,.26)}
+.conf.media{color:var(--warning);background:rgba(255,200,80,.12);border-color:rgba(255,211,107,.28)}
+.conf.baja{color:var(--faint);background:rgba(255,255,255,.05);border-color:rgba(255,255,255,.1)}
+.profit{display:flex;flex-direction:column;align-items:flex-end;gap:2px;margin-right:8px}
+.profit .v{font-size:22px;font-weight:800;color:var(--good);white-space:nowrap}
+.profit .k{font-size:11.5px;color:var(--muted);white-space:nowrap}
+.act{display:flex;align-items:center;gap:14px}
+.ref{font-size:13px;color:var(--muted)}
+.ref b{color:var(--text);font-weight:650}
+@media (max-width:640px){
+  .act{justify-content:space-between}
+  .profit{align-items:flex-start}
+}
+</style>
+</head>
+<body>
+<div class="bg"><div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div><div class="blob b4"></div></div>
+
+<div class="wrap">
+  <header class="hero glass">
+    <div class="brand" style="flex-direction:column;align-items:flex-start">
+      <h1>CarHunter · Mercado</h1>
+      <div class="sub" id="sub"></div>
+      <div class="costs" id="costs"></div>
+    </div>
+    <div class="stats" id="stats"></div>
+  </header>
+
+  <section>
+    <h2>Ranking de modelos</h2>
+    <p class="hint" id="rank-hint"></p>
+    <div class="glass tablewrap"><table id="rank"></table></div>
+  </section>
+
+  <section>
+    <h2 id="pros-title">Prospectos</h2>
+    <p class="hint" id="pros-hint"></p>
+    <div class="list" id="pros"></div>
+  </section>
+
+  <section>
+    <h2 id="only-title">Solo en venta</h2>
+    <p class="hint" id="only-hint"></p>
+    <div class="glass tablewrap"><table id="only"></table></div>
+  </section>
+
+  <footer id="footer"></footer>
+</div>
+
+<script type="application/json" id="payload">__PAYLOAD__</script>
+<script>
+(function(){
+  "use strict";
+  var P = JSON.parse(document.getElementById("payload").textContent);
+  var M = P.meta || {}, CUR = M.currency || "MXN";
+  var CAR_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 16l1.5-5.2A2 2 0 0 1 8.4 9.4h7.2a2 2 0 0 1 1.9 1.4L19 16"/><rect x="3" y="16" width="18" height="4" rx="1.5"/></svg>';
+
+  function money(n){ return typeof n === "number" ? "$" + Math.round(n).toLocaleString("en-US") + " " + CUR : "—"; }
+  function el(tag, cls, text){
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = String(text);
+    return e;
+  }
+  function byId(id){ return document.getElementById(id); }
+
+  // ---------- Encabezado ----------
+  var sub = ["Venta: " + M.sale_city, "Compra: " + M.buy_city];
+  if (M.first_seen) sub.push(M.days + (M.days === 1 ? " día" : " días") + " de datos (" + M.first_seen + " – " + M.last_seen + ")");
+  byId("sub").textContent = sub.join("  ·  ");
+
+  var costs = byId("costs");
+  (M.costs_used || []).forEach(function(c){ costs.appendChild(el("span", "cost", c.label + ": " + c.value)); });
+  (M.costs_missing || []).forEach(function(c){ costs.appendChild(el("span", "cost missing", "FALTA: " + c)); });
+
+  var stats = (M.per_city || []).map(function(c){ return ["", c.total, "Anuncios " + c.city]; });
+  stats.push(["new", M.comparable, "Grupos comparables"]);
+  stats.push(["warn", (P.prospects || []).length, "Prospectos"]);
+  stats.forEach(function(s){
+    var box = el("div", "stat glass " + s[0]);
+    box.appendChild(el("div", "v", s[1]));
+    box.appendChild(el("div", "l", s[2]));
+    byId("stats").appendChild(box);
+  });
+
+  // ---------- Tablas ordenables ----------
+  function sortableTable(table, cols, rows, sortKey, desc, rowClass){
+    var state = { key: sortKey, desc: desc };
+    var thead = el("thead"), tbody = el("tbody"), hr = el("tr");
+    cols.forEach(function(c){
+      var th = el("th", "", c.label);
+      if (c.sort !== false){
+        th.addEventListener("click", function(){
+          if (state.key === c.key) state.desc = !state.desc;
+          else { state.key = c.key; state.desc = c.num !== false; }
+          draw();
+        });
+      }
+      th.dataset.key = c.key;
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+    table.appendChild(thead); table.appendChild(tbody);
+
+    function value(r, key){
+      var col = cols.filter(function(c){ return c.key === key; })[0];
+      return col && col.value ? col.value(r) : r[key];
+    }
+    function draw(){
+      Array.prototype.forEach.call(hr.children, function(th){
+        th.classList.toggle("on", th.dataset.key === state.key);
+        th.classList.toggle("asc", th.dataset.key === state.key && !state.desc);
+      });
+      var sorted = rows.slice().sort(function(a, b){
+        var x = value(a, state.key), y = value(b, state.key);
+        if (x === null || x === undefined) return 1;
+        if (y === null || y === undefined) return -1;
+        var r = typeof x === "number" ? x - y : String(x).localeCompare(String(y), "es");
+        return state.desc ? -r : r;
+      });
+      tbody.replaceChildren();
+      if (!sorted.length){
+        var tr0 = el("tr"), td0 = el("td", "", "Sin datos todavía.");
+        td0.colSpan = cols.length; td0.style.textAlign = "center"; td0.style.color = "var(--muted)";
+        tr0.appendChild(td0); tbody.appendChild(tr0);
+        return;
+      }
+      sorted.forEach(function(r){
+        var tr = el("tr", rowClass ? rowClass(r) : "");
+        cols.forEach(function(c){
+          var td = el("td", c.cls ? c.cls(r) : "");
+          var content = c.render ? c.render(r) : r[c.key];
+          if (content instanceof Node) td.appendChild(content);
+          else td.textContent = content === null || content === undefined ? "—" : String(content);
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+    }
+    draw();
+  }
+
+  function signCls(key){ return function(r){ return typeof r[key] === "number" ? (r[key] >= 0 ? "pos" : "neg") : ""; }; }
+  function modelName(r){ return r.brand + " " + r.model; }
+  function confPill(r){ return el("span", "conf " + r.confianza, r.confianza); }
+  var CONF_ORDER = { alta: 3, media: 2, baja: 1 };
+
+  var hasNet = (P.ranking || []).some(function(r){ return typeof r.ganancia_neta === "number"; });
+  sortableTable(byId("rank"), [
+    { key: "modelo", label: "Modelo", num: false, value: modelName, render: modelName },
+    { key: "year_start", label: "Años", render: function(r){ return r.years; } },
+    { key: "n_venta", label: "Anuncios " + M.sale_short },
+    { key: "n_compra", label: "Anuncios " + M.buy_short },
+    { key: "mediana_venta", label: "Mediana " + M.sale_short, render: function(r){ return money(r.mediana_venta); } },
+    { key: "mediana_compra", label: "Mediana " + M.buy_short, render: function(r){ return money(r.mediana_compra); } },
+    { key: "ganancia_bruta", label: "Ganancia bruta", cls: signCls("ganancia_bruta"), render: function(r){ return money(r.ganancia_bruta); } },
+    { key: "ganancia_neta", label: "Ganancia neta", cls: signCls("ganancia_neta"), render: function(r){ return typeof r.ganancia_neta === "number" ? money(r.ganancia_neta) : "faltan costos"; } },
+    { key: "confianza", label: "Confianza", value: function(r){ return CONF_ORDER[r.confianza] || 0; }, render: confPill },
+    { key: "velocidad", label: "Velocidad de venta", sort: false, cls: function(){ return "pending"; }, render: function(){ return "pendiente (fase 3b)"; } }
+  ], P.ranking || [], hasNet ? "ganancia_neta" : "ganancia_bruta", true,
+     function(r){ return r.confianza === "baja" ? "low" : ""; });
+  byId("rank-hint").textContent = "Grupos con anuncios en ambas ciudades (marca, modelo y rango de años). " +
+    "Bruta = mediana " + M.sale_city + " − mediana " + M.buy_city + " − madrina. Clic en una columna para ordenar. Confianza baja en gris.";
+
+  // ---------- Prospectos ----------
+  byId("pros-title").textContent = "Prospectos en " + M.buy_city;
+  byId("pros-hint").textContent = "Ganancia estimada = mediana " + M.sale_city + " del grupo − precio − costos" +
+    (M.costs_missing && M.costs_missing.length ? " capturados (faltan: " + M.costs_missing.join(", ") + ")" : "") +
+    ". Mínimo " + money(M.goal) + "; grupos con al menos " + M.min_sale + " anuncios en " + M.sale_city + ".";
+
+  function placeholder(){ var ph = el("div", "ph"); ph.innerHTML = CAR_SVG; return ph; }
+  var pros = byId("pros");
+  if (!(P.prospects || []).length){
+    pros.appendChild(el("div", "empty glass", "No hay prospectos que alcancen la ganancia mínima."));
+  }
+  (P.prospects || []).forEach(function(p){
+    var r = el("article", "row glass");
+    var thumb = el("div", "thumb");
+    if (typeof p.image === "string" && p.image.indexOf("https://") === 0){
+      var img = document.createElement("img");
+      img.loading = "lazy"; img.referrerPolicy = "no-referrer";
+      img.alt = p.title || "Vehículo"; img.src = p.image;
+      img.addEventListener("error", function(){ img.replaceWith(placeholder()); });
+      thumb.appendChild(img);
+    } else thumb.appendChild(placeholder());
+    r.appendChild(thumb);
+
+    var data = el("div", "data");
+    var l1 = el("div", "l1");
+    l1.appendChild(el("div", "price", money(p.price)));
+    var t = el("div", "title", p.title || "Sin título"); t.title = p.title || "";
+    l1.appendChild(t);
+    data.appendChild(l1);
+    var parts = [];
+    if (p.location) parts.push(p.location);
+    if (typeof p.mileage === "number") parts.push(p.mileage.toLocaleString("en-US") + " mi");
+    parts.push("Grupo: " + p.group);
+    data.appendChild(el("div", "l2", parts.join(" · ")));
+    var ref = el("div", "ref");
+    ref.appendChild(document.createTextNode("Mediana " + M.sale_city + ": "));
+    ref.appendChild(el("b", "", money(p.mediana_venta)));
+    ref.appendChild(document.createTextNode(" (" + p.n_venta + " anuncios) · confianza "));
+    ref.appendChild(el("span", "conf " + p.confianza, p.confianza));
+    data.appendChild(ref);
+    r.appendChild(data);
+
+    var act = el("div", "act");
+    var prof = el("div", "profit");
+    prof.appendChild(el("div", "v", money(p.ganancia)));
+    prof.appendChild(el("div", "k", p.completa ? "ganancia estimada" : "ganancia est. (solo costos capturados)"));
+    act.appendChild(prof);
+    if (typeof p.url === "string" && p.url.indexOf("https://www.facebook.com/") === 0){
+      var a = el("a", "btn", "Ver ↗");
+      a.href = p.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+      act.appendChild(a);
+    }
+    r.appendChild(act);
+    pros.appendChild(r);
+  });
+
+  // ---------- Solo en venta ----------
+  byId("only-title").textContent = "Solo en " + M.sale_city;
+  byId("only-hint").textContent = "Grupos con anuncios en " + M.sale_city + " pero sin oferta en " + M.buy_city + ".";
+  sortableTable(byId("only"), [
+    { key: "modelo", label: "Modelo", num: false, value: modelName, render: modelName },
+    { key: "year_start", label: "Años", render: function(r){ return r.years; } },
+    { key: "n_venta", label: "Anuncios " + M.sale_short },
+    { key: "mediana_venta", label: "Mediana " + M.sale_short, render: function(r){ return money(r.mediana_venta); } }
+  ], P.only_sale || [], "n_venta", true);
+
+  byId("footer").textContent = "Estimaciones con datos de Facebook Marketplace; verifica cada carro y su legalidad (pedimento, REPUVE) antes de comprar. · Generado el " + (M.generated_at || "");
+})();
+</script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    main()

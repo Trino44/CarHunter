@@ -1,0 +1,13 @@
+{
+  "ciudad_venta": "sanluispotosi",
+  "ciudad_compra": "ciudadjuarez",
+  "moneda": "MXN",
+  "madrina": 10000,
+  "tramites_slp": null,
+  "reacondicionamiento": null,
+  "colchon_porcentaje": null,
+  "ganancia_minima": 15000,
+  "anios_por_grupo": 3,
+  "minimo_anuncios_venta": 3,
+  "minimo_anuncios_compra": 2
+}
