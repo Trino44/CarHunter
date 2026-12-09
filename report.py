@@ -78,6 +78,7 @@ def prepare_listing(row, run_started_at=None):
         "original_price": row.get("original_price"),
         "location": row.get("location"),
         "search_location": row.get("search_location"),
+        "currency": row.get("currency"),
         "year": row.get("year"),
         "brand": row.get("brand"),
         "model": row.get("model"),
@@ -139,7 +140,7 @@ def build_html(listings, meta):
 
 
 def write_report(rows, run_started_at=None, min_price=None, max_price=None,
-                 location=None, open_browser=True):
+                 location=None, open_browser=True, currency="USD"):
     """Genera el reporte a partir de filas de la base y lo guarda en reports/.
 
     location puede ser un slug ("elpaso") o una lista de slugs (varias ciudades).
@@ -161,6 +162,7 @@ def write_report(rows, run_started_at=None, min_price=None, max_price=None,
         "max_price": max_price,
         "generated_at": format_datetime_es(now),
         "run_started_at": format_datetime_es(run_started_at),
+        "currency": currency or "USD",
     }
 
     os.makedirs(REPORTS_DIR, exist_ok=True)
@@ -387,7 +389,12 @@ footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
   var CAR_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 16l1.5-5.2A2 2 0 0 1 8.4 9.4h7.2a2 2 0 0 1 1.9 1.4L19 16"/><rect x="3" y="16" width="18" height="4" rx="1.5"/></svg>';
   var PIN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></svg>';
 
-  function money(n){ return (typeof n === "number") ? "$" + n.toLocaleString("en-US") : "—"; }
+  // "$240,000 MXN" / "$4,800 USD" (sin moneda si cur esta vacio)
+  function money(n, cur){
+    if (typeof n !== "number") return "—";
+    return "$" + n.toLocaleString("en-US") + (cur ? " " + cur : "");
+  }
+  function cur(item){ return (item && item.currency) || M.currency || "USD"; }
   function el(tag, cls, text){
     var e = document.createElement(tag);
     if (cls) e.className = cls;
@@ -408,7 +415,7 @@ footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
   var subParts = [];
   if (M.location) subParts.push(M.location);
   if (typeof M.min_price === "number" && typeof M.max_price === "number")
-    subParts.push(money(M.min_price) + " – " + money(M.max_price));
+    subParts.push(money(M.min_price) + " – " + money(M.max_price, M.currency || "USD"));
   if (M.run_started_at) subParts.push("Búsqueda: " + M.run_started_at);
   document.getElementById("sub").textContent = subParts.join("  ·  ");
 
@@ -416,7 +423,7 @@ footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
     ["", S.total, "Anuncios"],
     ["new", S.new, "Nuevos"],
     ["warn", S.with_alerts, "Con alertas"],
-    ["", money(S.median_price), "Precio mediano"]
+    ["", money(S.median_price, M.currency || "USD"), "Precio mediano"]
   ];
   var statsBox = document.getElementById("stats");
   stats.forEach(function(s){
@@ -485,9 +492,9 @@ footer{margin-top:40px;text-align:center;color:var(--faint);font-size:12px}
     var body = el("div", "body");
 
     var pr = el("div", "price-row");
-    pr.appendChild(el("div", "price", money(item.price)));
+    pr.appendChild(el("div", "price", money(item.price, cur(item))));
     if (typeof item.original_price === "number" && item.original_price > item.price)
-      pr.appendChild(el("div", "was", money(item.original_price)));
+      pr.appendChild(el("div", "was", money(item.original_price, cur(item))));
     body.appendChild(pr);
 
     body.appendChild(el("div", "title", item.title || "Sin título"));
@@ -595,6 +602,7 @@ def main():
             max_price=latest["max_price"],
             location=MARKETPLACE_LOCATION,
             open_browser=not args.no_open,
+            currency=latest.get("currency") or "USD",
         )
     else:
         rows = fetch_all_listings()

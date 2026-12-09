@@ -14,6 +14,11 @@ Ubicacion (elige una; por defecto MARKETPLACE_LOCATION de config/.env):
     python main.py --state TX          -> todas las ciudades de TX en locations.json
     python main.py --all               -> todo el catalogo (pide confirmacion)
     python main.py --state TX --max-cities 3   -> tope de ciudades (default 8)
+    python main.py --state MX          -> Mexico: precios en MXN y rango del estado
+
+Moneda: la del estado en locations.json ("currency"; default USD). No se
+pueden mezclar USD y MXN en una misma busqueda. Sin --min/--max se usa el
+min_price/max_price del estado si existe; si no, el de config/.env.
 
 Flujo:
     scraping (una o varias ciudades) -> raw_listings.json -> normalizar -> filtrar
@@ -89,14 +94,63 @@ def parse_args():
 # UBICACIONES
 # ============================================================
 
-def load_locations():
+def load_locations(required=True):
     try:
         with open(LOCATIONS_FILE, "r", encoding="utf-8") as file:
             return json.load(file)
     except FileNotFoundError:
+        if not required:
+            return {}
         raise SystemExit(f"No existe {LOCATIONS_FILE}.")
     except json.JSONDecodeError as exc:
         raise SystemExit(f"{LOCATIONS_FILE} no es JSON valido: {exc}")
+
+
+def state_of_city(city, catalog):
+    """Codigo del estado (ej. "MX") que contiene la ciudad, o None."""
+    for code, state in catalog.items():
+        if city in state.get("cities", []):
+            return code
+    return None
+
+
+def location_settings(cities, catalog):
+    """Moneda y rango de precio segun los estados de las ciudades.
+
+    - Moneda: la del estado ("currency"); si no la tiene, "USD".
+    - Si las ciudades tienen monedas distintas, se detiene.
+    - Rango: min_price/max_price del estado si todas las ciudades comparten
+      el mismo rango; si no, None (main usa el de config).
+    """
+    currencies = {}
+    ranges = set()
+
+    for city in cities:
+        state = catalog.get(state_of_city(city, catalog)) or {}
+        currency = str(state.get("currency") or "USD").upper()
+        currencies.setdefault(currency, []).append(city)
+
+        if state.get("min_price") is not None or state.get("max_price") is not None:
+            ranges.add((state.get("min_price"), state.get("max_price")))
+        else:
+            ranges.add((None, None))
+
+    if len(currencies) > 1:
+        detail = "; ".join(
+            f"{currency}: {', '.join(names)}" for currency, names in currencies.items()
+        )
+        raise SystemExit(
+            "No se pueden mezclar USD y MXN en una búsqueda. "
+            f"({detail}). Busca cada moneda por separado."
+        )
+
+    min_price, max_price = ranges.pop() if len(ranges) == 1 else (None, None)
+
+    return {
+        "currency": next(iter(currencies)),
+        "min_price": min_price,
+        "max_price": max_price,
+    }
 
 
 def unique(items):
@@ -124,7 +178,7 @@ def confirm(question):
 
 
 def resolve_cities(args):
-    """Devuelve la lista de slugs a buscar segun --city / --state / --all."""
+    """Devuelve (slugs a buscar, ajustes de moneda/rango) segun --city / --state / --all."""
     if args.max_cities < 1:
         raise SystemExit("--max-cities debe ser 1 o mayor.")
 
@@ -165,6 +219,9 @@ def resolve_cities(args):
         )
         cities = cities[:args.max_cities]
 
+    # Moneda y rango segun el estado de cada ciudad (antes de pedir confirmacion)
+    settings = location_settings(cities, load_locations(required=False))
+
     if args.all:
         minutes = estimate_minutes(len(cities), args)
         print(
@@ -177,7 +234,7 @@ def resolve_cities(args):
         if not confirm("Continuar?"):
             raise SystemExit("Cancelado.")
 
-    return cities
+    return cities, settings
 
 
 def scrape_cities(cities):
@@ -233,26 +290,39 @@ def scrape_cities(cities):
 def main():
     args = parse_args()
 
-    min_price = args.min if args.min is not None else MIN_PRICE
-    max_price = args.max if args.max is not None else MAX_PRICE
+    cities, settings = resolve_cities(args)
+    currency = settings["currency"]
+
+    # Prioridad: --min/--max > rango del estado en locations.json > config/.env
+    if args.min is not None:
+        min_price = args.min
+    elif settings["min_price"] is not None:
+        min_price = settings["min_price"]
+    else:
+        min_price = MIN_PRICE
+
+    if args.max is not None:
+        max_price = args.max
+    elif settings["max_price"] is not None:
+        max_price = settings["max_price"]
+    else:
+        max_price = MAX_PRICE
 
     if min_price > max_price:
         raise SystemExit(
-            f"Rango invalido: --min {min_price} es mayor que --max {max_price}."
+            f"Rango invalido: minimo {min_price} es mayor que maximo {max_price}."
         )
-
-    cities = resolve_cities(args)
 
     print()
     print("=" * 70)
     print("CARHUNTER")
-    print(f"Rango de precio: ${min_price:,} - ${max_price:,}")
+    print(f"Rango de precio: ${min_price:,} - ${max_price:,} {currency}")
     print(f"Ciudades ({len(cities)}): {', '.join(cities)}")
     print("=" * 70)
 
     print("\nPreparing database...")
     create_tables()
-    run_id, run_started_at = start_run(min_price, max_price)
+    run_id, run_started_at = start_run(min_price, max_price, currency)
 
     print("\nStarting Facebook Marketplace scraper...")
     raw_listings, per_city, searched = scrape_cities(cities)
@@ -300,6 +370,7 @@ def main():
         max_price=max_price,
         location=searched or cities,
         open_browser=not args.no_open,
+        currency=currency,
     )
 
     summary = summarize([prepare_listing(row, run_started_at) for row in rows])

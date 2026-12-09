@@ -104,7 +104,7 @@ def is_price_string(text):
     """Detect whether a string is a price label rather than a title.
 
     Acepta formatos de EE. UU.: "US$4,800", "$4,800", "USD 4800", "4800",
-    y "Free"/"Gratis".
+    de Mexico: "MX$240,000", "MXN 240000", y "Free"/"Gratis".
     """
     if not text:
         return True
@@ -116,15 +116,15 @@ def is_price_string(text):
 
     return bool(
         re.match(
-            r"^(?:USD|US\$|\$)?\s*[\d,.]+$",
+            r"^(?:USD|US\$|MXN|MX\$|\$)?\s*[\d,.]+$",
             clean,
         )
     )
 
 
-# Precio en dolares: "US$9,500", "$9,500", "USD$9,500", "US$ 9,500.00"
+# Precio: "US$9,500", "$9,500", "USD$9,500", "US$ 9,500.00", "MX$240,000", "MXN$240,000"
 ARIA_PRICE_RE = re.compile(
-    r"(?:USD|US)?\s?\$\s?\d+(?:,\d{3})*(?:\.\d+)?",
+    r"(?:USD|US|MXN|MX)?\s?\$\s?\d+(?:,\d{3})*(?:\.\d+)?",
     re.IGNORECASE,
 )
 
@@ -246,6 +246,8 @@ def find_title(lines, price_raw):
         if upper in {
             "JUST LISTED",
             "NEWLY LISTED",
+            "RECIÉN PUBLICADO",
+            "RECIEN PUBLICADO",
             "CREATE NEW LISTING",
             "VEHICLES",
             "VEHICLE",
@@ -355,6 +357,11 @@ def extract_listing_from_link(link, detail_page=None):
         "title": title,
         "title_raw": title,
         "price": price_int,
+        "currency": (
+            "MXN"
+            if str(raw_price).strip().upper().startswith("MX")
+            else "USD"
+        ),
         "original_price": (
             parse_price_to_int(aria_data["original_price"])
             if aria_data and aria_data.get("original_price")

@@ -56,6 +56,22 @@ ARIA_CASES = [
         {"title": "2019 Hyundai kona SE", "price": "US$6,500", "original_price": None,
          "location": "El Paso, TX", "facebook_item_id": "2647188722389158"},
     ),
+    # --- Mexico (MX$) ---
+    (
+        "Just listed, 2018 Kia Optima, MX$240,000, Soledad de Graciano Sánchez, SLP, listing 2124573641559479",
+        {"title": "2018 Kia Optima", "price": "MX$240,000", "original_price": None,
+         "location": "Soledad de Graciano Sánchez, SLP", "facebook_item_id": "2124573641559479"},
+    ),
+    (
+        "Just listed, 2017 Jeep Grand Cherokee, MX$150,000, reduced from MX$160,000, Juárez, Chih, listing 1088407347593159",
+        {"title": "2017 Jeep Grand Cherokee", "price": "MX$150,000", "original_price": "MX$160,000",
+         "location": "Juárez, Chih", "facebook_item_id": "1088407347593159"},
+    ),
+    (
+        "2014 Dodge Durango, MX$138,000, Soledad de Graciano Sánchez, SLP, publicación 1096509166736280",
+        {"title": "2014 Dodge Durango", "price": "MX$138,000", "original_price": None,
+         "location": "Soledad de Graciano Sánchez, SLP", "facebook_item_id": "1096509166736280"},
+    ),
 ]
 
 TITLE_CASES = [
@@ -64,11 +80,14 @@ TITLE_CASES = [
      "2019 Nissan altima 2.5 SV Sedan 4D"),
     (["US$4,800", "123K miles", "2012 Honda Civic LX"], "2012 Honda Civic LX"),
     (["Free", "2005 Chevy Silverado"], "2005 Chevy Silverado"),
+    (["Recién publicado", "MX$240,000", "2018 Kia Optima", "Soledad de Graciano Sánchez, SLP"],
+     "2018 Kia Optima"),
 ]
 
 PRICE_STRING_CASES = [
     ("US$4,800", True), ("$4,800", True), ("USD 4800", True), ("Free", True),
     ("2016 Ford explorer", False), ("El Paso, TX", False),
+    ("MX$240,000", True), ("MXN 240000", True),
 ]
 
 

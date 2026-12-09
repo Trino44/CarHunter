@@ -36,6 +36,15 @@ SUSPICIOUS_PRICE_FLOORS = [
     (12, 2000),
 ]
 
+# Lo mismo para anuncios en pesos mexicanos (listing["currency"] == "MXN").
+# Valores iniciales, ajustables.
+SUSPICIOUS_PRICE_FLOORS_MXN = [
+    (4, 150000),
+    (7, 90000),
+    (10, 55000),
+    (12, 35000),
+]
+
 # Frases que indican que el precio publicado es enganche o pago parcial.
 BAIT_KEYWORDS = [
     "down payment",
@@ -157,16 +166,27 @@ def find_keyword(text, keywords):
     return None
 
 
-def price_floor_for_age(age):
+def price_floor_for_age(age, floors=SUSPICIOUS_PRICE_FLOORS):
     """Precio minimo creible para esa antiguedad, o None si no aplica."""
     if age is None or age < 0:
         return None
 
-    for max_age, floor in SUSPICIOUS_PRICE_FLOORS:
+    for max_age, floor in floors:
         if age <= max_age:
             return floor
 
     return None
+
+
+def listing_currency(listing):
+    """'MXN' si el anuncio esta en pesos; cualquier otro valor se trata como 'USD'."""
+    currency = str(listing.get("currency") or "").strip().upper()
+    return "MXN" if currency == "MXN" else "USD"
+
+
+def format_money(amount, currency):
+    """'$150,000 MXN' / '$4,800 USD'."""
+    return f"${amount:,} {currency}"
 
 
 def _alert(code, level, label, detail):
@@ -197,6 +217,12 @@ def compute_alerts(listing, current_year=None):
     price = listing.get("price")
     original_price = listing.get("original_price")
     year = listing.get("year")
+    currency = listing_currency(listing)
+    floors = (
+        SUSPICIOUS_PRICE_FLOORS_MXN
+        if currency == "MXN"
+        else SUSPICIOUS_PRICE_FLOORS
+    )
 
     search_text = normalize_for_search(
         " ".join(
@@ -245,7 +271,7 @@ def compute_alerts(listing, current_year=None):
     bait_keyword = find_keyword(search_text, BAIT_KEYWORDS)
     financing_keyword = find_keyword(search_text, FINANCING_KEYWORDS)
     age = (current_year - year) if isinstance(year, int) else None
-    floor = price_floor_for_age(age)
+    floor = price_floor_for_age(age, floors)
     price_too_low = isinstance(price, int) and floor is not None and price < floor
 
     if bait_keyword:
@@ -257,7 +283,7 @@ def compute_alerts(listing, current_year=None):
         ))
     elif price_too_low:
         detail = (
-            f"${price:,} es muy bajo para un {year}. "
+            f"{format_money(price, currency)} es muy bajo para un {year}. "
             "Puede ser enganche, mensualidad o fraude."
         )
         if financing_keyword:
@@ -281,8 +307,8 @@ def compute_alerts(listing, current_year=None):
         alerts.append(_alert(
             "reduced",
             "good",
-            f"Rebajado ${drop:,}",
-            f"Antes ${original_price:,}.",
+            f"Rebajado {format_money(drop, currency)}",
+            f"Antes {format_money(original_price, currency)}.",
         ))
 
     return alerts

@@ -77,6 +77,9 @@ ALTER TABLE listings ADD COLUMN IF NOT EXISTS image_url TEXT;
 -- Ciudad (slug de Marketplace) en la que se encontro el anuncio (v3)
 ALTER TABLE listings ADD COLUMN IF NOT EXISTS search_location TEXT;
 
+-- Moneda del precio: "USD" o "MXN" (v4)
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS currency TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_listings_price       ON listings (price);
 CREATE INDEX IF NOT EXISTS idx_listings_brand_model ON listings (brand, model);
 CREATE INDEX IF NOT EXISTS idx_listings_last_seen   ON listings (last_seen_at);
@@ -92,6 +95,9 @@ CREATE TABLE IF NOT EXISTS scrape_runs (
     accepted     INTEGER,
     saved        INTEGER
 );
+
+-- Moneda del rango de precio de la busqueda (v4)
+ALTER TABLE scrape_runs ADD COLUMN IF NOT EXISTS currency TEXT;
 """
 
 
@@ -107,7 +113,7 @@ INSERT INTO listings (
     year, brand, model, trim_level, mileage, transmission, fuel_type,
     title_status, condition,
     detail_text, image_url,
-    search_location
+    search_location, currency
 )
 VALUES (
     %(facebook_item_id)s, %(url)s,
@@ -115,7 +121,7 @@ VALUES (
     %(year)s, %(brand)s, %(model)s, %(trim_level)s, %(mileage)s, %(transmission)s, %(fuel_type)s,
     %(title_status)s, %(condition)s,
     %(detail_text)s, %(image_url)s,
-    %(search_location)s
+    %(search_location)s, %(currency)s
 )
 ON CONFLICT (facebook_item_id) DO UPDATE SET
     url            = EXCLUDED.url,
@@ -136,6 +142,7 @@ ON CONFLICT (facebook_item_id) DO UPDATE SET
     detail_text    = COALESCE(EXCLUDED.detail_text,  listings.detail_text),
     image_url      = COALESCE(EXCLUDED.image_url,    listings.image_url),
     search_location = EXCLUDED.search_location,
+    currency       = EXCLUDED.currency,
     last_seen_at   = NOW();
 """
 
@@ -146,7 +153,7 @@ LISTING_COLUMNS = """
     title, price, original_price, location, description,
     year, brand, model, trim_level, mileage, transmission, fuel_type,
     title_status, condition, detail_text, image_url,
-    search_location,
+    search_location, currency,
     first_seen_at, last_seen_at
 """
 
@@ -267,6 +274,7 @@ def _build_params(listing):
         "detail_text": _clean_text(listing.get("detail_text")),
         "image_url": _first_image(listing),
         "search_location": _clean_text(listing.get("search_location")),
+        "currency": _clean_text(listing.get("currency")),
     }
 
 
@@ -327,7 +335,7 @@ def save_listings(listings):
 # Historial de busquedas
 # ---------------------------------------------------------------------------
 
-def start_run(min_price, max_price):
+def start_run(min_price, max_price, currency="USD"):
     """Registra el inicio de una busqueda.
 
     Devuelve (run_id, started_at). started_at es la hora del servidor de
@@ -338,11 +346,11 @@ def start_run(min_price, max_price):
         with connection.cursor() as cursor:
             cursor.execute(
                 """
-                INSERT INTO scrape_runs (min_price, max_price)
-                VALUES (%s, %s)
+                INSERT INTO scrape_runs (min_price, max_price, currency)
+                VALUES (%s, %s, %s)
                 RETURNING id, started_at;
                 """,
-                (min_price, max_price),
+                (min_price, max_price, currency),
             )
             run_id, started_at = cursor.fetchone()
         connection.commit()
@@ -395,7 +403,7 @@ def fetch_latest_run():
     rows = _fetch_dicts(
         """
         SELECT id, started_at, finished_at, min_price, max_price,
-               scraped, accepted, saved
+               scraped, accepted, saved, currency
         FROM scrape_runs
         WHERE finished_at IS NOT NULL
         ORDER BY started_at DESC
