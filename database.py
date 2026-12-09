@@ -80,6 +80,13 @@ ALTER TABLE listings ADD COLUMN IF NOT EXISTS search_location TEXT;
 -- Moneda del precio: "USD" o "MXN" (v4)
 ALTER TABLE listings ADD COLUMN IF NOT EXISTS currency TEXT;
 
+-- Seguimiento del anuncio (velocidad de venta) (v6)
+-- status: active / pending / sold / unavailable / unknown
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS status TEXT;
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS status_checked_at TIMESTAMPTZ;
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS status_changed_at TIMESTAMPTZ;
+ALTER TABLE listings ADD COLUMN IF NOT EXISTS status_snippet TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_listings_price       ON listings (price);
 CREATE INDEX IF NOT EXISTS idx_listings_brand_model ON listings (brand, model);
 CREATE INDEX IF NOT EXISTS idx_listings_last_seen   ON listings (last_seen_at);
@@ -577,3 +584,120 @@ def fetch_dealer_offers():
         ORDER BY costo_nacional_mxn ASC NULLS LAST, price_mxn ASC NULLS LAST;
         """
     )
+
+
+# ---------------------------------------------------------------------------
+# Seguimiento de anuncios (velocidad de venta)
+# ---------------------------------------------------------------------------
+
+FINAL_STATUSES = ("sold", "unavailable")
+RECHECK_STATUSES = ("active", "pending", "unknown")
+
+# Anuncios de una ciudad que NO aparecieron en la ultima busqueda terminada
+# que incluyo esa ciudad. Esa busqueda es la ultima scrape_run iniciada antes
+# (o igual) del last_seen_at mas reciente de la ciudad.
+LISTINGS_TO_CHECK_SQL = f"""
+WITH city_last_seen AS (
+    SELECT MAX(last_seen_at) AS seen
+    FROM listings
+    WHERE search_location = %(city)s
+),
+last_run AS (
+    SELECT MAX(started_at) AS started
+    FROM scrape_runs
+    WHERE finished_at IS NOT NULL
+      AND started_at <= (SELECT seen FROM city_last_seen)
+)
+SELECT {LISTING_COLUMNS}, status, status_checked_at, status_changed_at
+FROM listings
+WHERE search_location = %(city)s
+  AND currency = 'MXN'
+  AND last_seen_at < (SELECT started FROM last_run)
+  AND first_seen_at <= NOW() - INTERVAL '1 day'
+  AND (status IS NULL OR status IN %(recheck)s)
+  AND (status_checked_at IS NULL OR status_checked_at < NOW() - INTERVAL '20 hours')
+ORDER BY last_seen_at ASC;
+"""
+
+
+def fetch_listings_to_check(city, limit, allowed_map=None):
+    """Anuncios de 'city' por revisar (ver LISTINGS_TO_CHECK_SQL), dentro de su zona.
+
+    allowed_map: {slug: [sufijos]} de zones.allowed_locations_map; si es None
+    se lee de locations.json. Devuelve como maximo 'limit' anuncios.
+    """
+    from zones import allowed_locations_map, filter_by_zone
+
+    if allowed_map is None:
+        import json
+        with open("locations.json", "r", encoding="utf-8") as file:
+            allowed_map = allowed_locations_map(json.load(file))
+
+    rows = _fetch_dicts(
+        LISTINGS_TO_CHECK_SQL,
+        {"city": city, "recheck": tuple(RECHECK_STATUSES)},
+    )
+    in_zone, _ = filter_by_zone(rows, allowed_map)
+    return in_zone[:max(0, int(limit))]
+
+
+def update_listing_status(facebook_item_id, status, snippet):
+    """Guarda el estado revisado. status_checked_at = NOW() siempre;
+    status_changed_at = NOW() solo si el estado cambia. Los anuncios que ya
+    estan en un estado final ('sold', 'unavailable') no se modifican.
+    Devuelve True si se actualizo la fila.
+    """
+    connection = get_connection()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE listings
+                SET status_changed_at = CASE
+                        WHEN status IS DISTINCT FROM %(status)s THEN NOW()
+                        ELSE status_changed_at
+                    END,
+                    status = %(status)s,
+                    status_snippet = %(snippet)s,
+                    status_checked_at = NOW()
+                WHERE facebook_item_id = %(id)s
+                  AND (status IS NULL OR status NOT IN %(final)s);
+                """,
+                {"status": status, "snippet": snippet, "id": str(facebook_item_id),
+                 "final": tuple(FINAL_STATUSES)},
+            )
+            updated = cursor.rowcount == 1
+        connection.commit()
+        return updated
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def fetch_listing_statuses():
+    """{facebook_item_id: {status, status_changed_at}} de los anuncios ya revisados.
+
+    Si las columnas de seguimiento aun no existen (create_tables no se ha
+    ejecutado desde la v6), devuelve {} en lugar de fallar.
+    """
+    import psycopg2.errors
+
+    try:
+        rows = _fetch_dicts(
+            """
+            SELECT facebook_item_id, status, status_changed_at
+            FROM listings
+            WHERE status IS NOT NULL;
+            """
+        )
+    except psycopg2.errors.UndefinedColumn:
+        return {}
+    return {
+        row["facebook_item_id"]: {
+            "status": row["status"],
+            "status_changed_at": row["status_changed_at"],
+        }
+        for row in rows
+    }

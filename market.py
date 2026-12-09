@@ -15,6 +15,7 @@ Las funciones de analisis son puras (se prueban sin BD en test_market.py).
 import argparse
 import json
 import os
+import statistics
 import webbrowser
 from datetime import datetime
 from pathlib import Path
@@ -173,6 +174,46 @@ def confidence(n_sale, n_buy, costs):
     return "baja"
 
 
+def _plural(n, singular, plural):
+    return f"{n} {singular if n == 1 else plural}"
+
+
+def velocity_stats(sale_listings):
+    """Velocidad de venta de un grupo en la ciudad de venta (status de track.py).
+
+    vendidos = status 'sold'; desaparecidos = 'sold' + 'unavailable';
+    dias_venta = mediana de (status_changed_at - first_seen_at) en dias de los
+    desaparecidos. velocidad = texto para el reporte.
+    """
+    sold = [l for l in sale_listings if l.get("status") == "sold"]
+    removed = [l for l in sale_listings if l.get("status") == "unavailable"]
+    gone = sold + removed
+
+    days = [
+        (l["status_changed_at"] - l["first_seen_at"]).total_seconds() / 86400
+        for l in gone
+        if l.get("status_changed_at") is not None and l.get("first_seen_at") is not None
+    ]
+    sale_days = round(statistics.median(days)) if days else None
+
+    if gone:
+        text = _plural(len(sold), "vendido", "vendidos")
+        if sale_days is not None:
+            text += f" · ~{_plural(sale_days, 'día', 'días')}"
+        if removed:
+            text += f" +{_plural(len(removed), 'retirado', 'retirados')}"
+    else:
+        text = "sin datos aún"
+
+    return {
+        "vendidos": len(sold),
+        "retirados": len(removed),
+        "desaparecidos": len(gone),
+        "dias_venta": sale_days,
+        "velocidad": text,
+    }
+
+
 def build_groups(listings, costs):
     """Agrupa por (marca, modelo, rango de anios) y calcula medianas y ganancias.
 
@@ -198,8 +239,11 @@ def build_groups(listings, costs):
             "model": " ".join(str(listing["model"]).split()),
             "sale": [],
             "buy": [],
+            "sale_rows": [],
         })
         bucket["sale" if city == sale_city else "buy"].append(listing["price"])
+        if city == sale_city:
+            bucket["sale_rows"].append(listing)
 
     groups = []
     for (brand_key, model_key, start, end), bucket in buckets.items():
@@ -234,6 +278,7 @@ def build_groups(listings, costs):
             "precio_min_venta": min(bucket["sale"]) if bucket["sale"] else None,
             "precio_max_venta": max(bucket["sale"]) if bucket["sale"] else None,
             "confianza": confidence(n_sale, n_buy, costs),
+            **velocity_stats(bucket["sale_rows"]),
             "ganancia_bruta": gross,
             "ganancia_neta": net,
         })
@@ -651,7 +696,10 @@ def _top_payload(c, costs):
     if c["faltan_costos"]:
         warnings.append(["danger", "Faltan costos: "
                          + ", ".join(COST_LABELS[k] for k in c["faltan_costos"])])
-    warnings.append(["info", "Velocidad de venta: pendiente"])
+    if g.get("desaparecidos"):
+        warnings.append(["good", "Velocidad de venta: " + g["velocidad"]])
+    else:
+        warnings.append(["info", "Velocidad de venta: pendiente"])
 
     is_listing = c["source"] == "listing"
     return {
@@ -831,8 +879,11 @@ def main():
     costs = load_json(COSTS_FILE)
     allowed_map = allowed_locations_map(load_json(LOCATIONS_FILE))
 
-    from database import fetch_all_listings, fetch_dealer_offers
+    from database import fetch_all_listings, fetch_dealer_offers, fetch_listing_statuses
     rows = fetch_all_listings()
+    statuses = fetch_listing_statuses()   # {} si aun no hay seguimiento (track.py)
+    for row in rows:
+        row.update(statuses.get(row.get("facebook_item_id"), {}))
     try:
         dealer_offers = fetch_dealer_offers()
     except Exception as exc:
@@ -1160,7 +1211,7 @@ td.pending{color:var(--faint);font-style:italic}
     { key: "ganancia_bruta", label: "Ganancia bruta", cls: signCls("ganancia_bruta"), render: function(r){ return money(r.ganancia_bruta); } },
     { key: "ganancia_neta", label: "Ganancia neta", cls: signCls("ganancia_neta"), render: function(r){ return typeof r.ganancia_neta === "number" ? money(r.ganancia_neta) : "faltan costos"; } },
     { key: "confianza", label: "Confianza", value: function(r){ return CONF_ORDER[r.confianza] || 0; }, render: confPill },
-    { key: "velocidad", label: "Velocidad de venta", sort: false, cls: function(){ return "pending"; }, render: function(){ return "pendiente (fase 3b)"; } }
+    { key: "dias_venta", label: "Velocidad de venta", cls: function(r){ return r.desaparecidos ? "" : "pending"; }, render: function(r){ return r.velocidad || "sin datos aún"; } }
   ], P.ranking || [], hasNet ? "ganancia_neta" : "ganancia_bruta", true,
      function(r){ return r.confianza === "baja" ? "low" : ""; });
   byId("rank-hint").textContent = "Grupos con anuncios en ambas ciudades (marca, modelo y rango de años). " +
