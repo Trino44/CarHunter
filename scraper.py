@@ -30,8 +30,28 @@ class FacebookBlockedError(RuntimeError):
     """Facebook redirigio a login/checkpoint: la sesion no sirve o hay bloqueo."""
 
 
-def build_marketplace_url(location):
-    """URL de busqueda de vehiculos para un slug de ciudad (ej. "elpaso")."""
+URL_MODES = ("search", "category")
+
+
+def build_marketplace_url(location, mode="search", min_price=None, max_price=None):
+    """URL de vehiculos de Marketplace para un slug de ciudad (ej. "elpaso").
+
+    mode "search":   /marketplace/<slug>/search?query=Vehicles... (EE. UU.; ignora precios)
+    mode "category": /marketplace/<slug>/vehicles[?minPrice=..&maxPrice=..]
+                     (vista de categoria: casi solo anuncios locales)
+    """
+    if mode == "category":
+        url = f"{FACEBOOK_BASE_URL}/marketplace/{location}/vehicles"
+        params = []
+        if min_price is not None:
+            params.append(f"minPrice={int(min_price)}")
+        if max_price is not None:
+            params.append(f"maxPrice={int(max_price)}")
+        return url + ("?" + "&".join(params) if params else "")
+
+    if mode != "search":
+        raise ValueError(f"url_mode desconocido: {mode!r} (usa {' o '.join(URL_MODES)})")
+
     return (
         f"{FACEBOOK_BASE_URL}"
         f"/marketplace/"
@@ -472,14 +492,17 @@ def try_newest_sort(page):
 # MAIN SCRAPER
 # ============================================================
 
-def scrape_marketplace(location=MARKETPLACE_LOCATION):
+def scrape_marketplace(location=MARKETPLACE_LOCATION, mode="search",
+                       min_price=None, max_price=None):
     if not location:
         raise RuntimeError(
             "MARKETPLACE_LOCATION is missing. "
             "Configure a US Marketplace location in .env."
         )
 
-    marketplace_url = build_marketplace_url(location)
+    marketplace_url = build_marketplace_url(
+        location, mode=mode, min_price=min_price, max_price=max_price
+    )
 
     if not os.path.exists(AUTH_STATE_FILE):
         raise RuntimeError(

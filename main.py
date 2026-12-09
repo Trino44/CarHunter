@@ -32,7 +32,7 @@ import random
 import time
 
 from config import MARKETPLACE_LOCATION, MIN_PRICE, MAX_PRICE
-from scraper import scrape_marketplace, FacebookBlockedError
+from scraper import scrape_marketplace, build_marketplace_url, FacebookBlockedError
 from normalizer import normalize_listings
 from filters import filter_listings
 from database import (
@@ -259,11 +259,27 @@ def print_zone_report(discarded, examples=5):
               f"Ejemplos: {'; '.join(samples)}")
 
 
-def scrape_cities(cities):
+def url_options(city, catalog, min_price=None, max_price=None):
+    """Modo de URL del estado de la ciudad y, si url_price_filter, el rango de precio.
+
+    Estados sin "url_mode" usan "search" y sin filtro de precio en la URL.
+    """
+    state = catalog.get(state_of_city(city, catalog)) or {}
+    options = {"mode": state.get("url_mode") or "search", "min_price": None, "max_price": None}
+    if state.get("url_price_filter"):
+        options["min_price"] = min_price
+        options["max_price"] = max_price
+    return options
+
+
+def scrape_cities(cities, min_price=None, max_price=None):
     """Busca cada ciudad. Si Facebook bloquea, detiene las restantes.
 
+    min_price/max_price solo se ponen en la URL de los estados con url_price_filter;
+    el filtro de precio en Python se aplica despues igual.
     Devuelve (listings_sin_duplicados, resumen_por_ciudad, ciudades_buscadas).
     """
+    catalog = load_locations(required=False)
     all_listings = []
     seen_ids = set()
     per_city = {city: {"raw": 0, "unique": 0, "status": "no buscada"} for city in cities}
@@ -272,8 +288,11 @@ def scrape_cities(cities):
     for index, city in enumerate(cities, start=1):
         print(f"\n--- Ciudad {index}/{len(cities)}: {city} ---")
 
+        options = url_options(city, catalog, min_price, max_price)
+        print(f"URL ({options['mode']}): {build_marketplace_url(city, **options)}")
+
         try:
-            city_listings = scrape_marketplace(city)
+            city_listings = scrape_marketplace(city, **options)
         except FacebookBlockedError as exc:
             per_city[city]["status"] = "bloqueada"
             print(f"\nAVISO: {exc}")
@@ -347,7 +366,7 @@ def main():
     run_id, run_started_at = start_run(min_price, max_price, currency)
 
     print("\nStarting Facebook Marketplace scraper...")
-    raw_listings, per_city, searched = scrape_cities(cities)
+    raw_listings, per_city, searched = scrape_cities(cities, min_price, max_price)
     print("\nRaw listings (sin duplicados):", len(raw_listings))
     save_raw_listings(raw_listings)
 
